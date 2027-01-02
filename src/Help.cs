@@ -8,6 +8,10 @@ class HelpForm : SoftForm, IFills
 {
     static readonly string[,] Sections =
     {
+        { "If something is not working",
+          "No controller found: connect it by cable, or pair it in the Windows Bluetooth settings and press the PS button.\n\n" +
+          "An older game does not recognise the controller over Bluetooth: turn monitoring off, then reconnect the controller.\n\n" +
+          "Found a bug? Report it on the app's GitHub page. Write which controller and Windows version you have, and whether you use Bluetooth or a cable. You need a free GitHub account, and the report is public." },
         { "The percentage is approximate",
           "The controller only reports its charge in 10% steps, so no app can read the exact number.\n\n" +
           "60% means the real charge is somewhere between 60% and 69%. Under 10% the app shows <10%.\n\n" +
@@ -66,15 +70,12 @@ class HelpForm : SoftForm, IFills
           "Click \"Customize\" to change the theme, the accent colour and the size of the app, and to choose which battery details are shown.\n\nDefault 1, Default 2, Vice 1 and Vice 2 are coloured like a controller. \"Grips\" is the colour of the main cards, \"Middle\" of the background and \"Touchpad\" of the cards at the top. These themes stay as they are. To change one, choose \"Make a copy\", or start from \"Custom\". Then click \"Grips\", \"Middle\" or \"Touchpad\" to choose your own colour, or a second colour that it fades into. To delete a copy, click the x next to its name in the list of themes, or \"Delete this copy\" at the end of it. The accent colour can fade too, which shows on buttons, switches and sliders. \"Reset\" brings the theme's own colours back. Text turns light or dark by itself, so it stays readable. While \"Accent colour\" is \"Theme colour\", switches and buttons take the colours that you chose for the middle. \"Outlines\" puts a line around the buttons or around the text on them, in any colour and in three widths. The controller in the test window gets the same colours. Your colours are saved for each theme.\n\nYou can also drag the edges or corners of the main window to resize it, or let it fill the screen with the square button at its top. The settings then open next to the battery.\n\n" +
           "With \"Everything in one window\" on, the settings, this help and the controller test open next to each other inside the main window. The arrow at the top of each one gives it its own window.\n\n" +
           "Compact mode shows only the percentage and the battery in a small window. Turn it on there, or with the \"Compact\" button at the top. " +
-          "Drag it where you want it. Double-click it to open the full window again, or right-click it for the menu." },
-        { "If something is not working",
-          "No controller found: connect it by cable, or pair it in the Windows Bluetooth settings and press the PS button.\n\n" +
-          "An older game does not recognise the controller over Bluetooth: turn monitoring off, then reconnect the controller." }
+          "Drag it where you want it. Double-click it to open the full window again, or right-click it for the menu." }
 #if STORE || PUBLIC
         , { "About and privacy",
           "This is an independent, unofficial app. It is not affiliated with, endorsed by or sponsored by Sony Interactive Entertainment. " +
           "DualSense and PlayStation are trademarks of Sony Interactive Entertainment Inc. and are used here only to say which controllers the app works with.\n\n" +
-          "The app sends nothing over the internet. A support link, if shown, only opens a web page in your browser. It keeps your settings, your controller's hardware address and its battery history on this PC only. " +
+          "The app sends nothing over the internet. Its links only open web pages in your browser. It keeps your settings, your controller's hardware address and its battery history on this PC only. " +
 #if STORE
           "Uninstalling the app removes them." },
 #else
@@ -129,11 +130,21 @@ class HelpForm : SoftForm, IFills
             var card = new SoftPanel(scale) { Location = new Point((int)(12 * scale), y) };
             int inside = AddText(card, Sections[i, 0], heading, () => Theme.Heading, (int)(14 * scale), width) + (int)(6 * scale);
             inside = AddText(card, Sections[i, 1], body, () => Theme.Text, inside, width) + (int)(14 * scale);
+            if (i == 0) inside = AddBugLink(card, inside - (int)(6 * scale)) + (int)(12 * scale);
             card.Size = new Size(wide - (int)(44 * scale), inside);
             Controls.Add(card);
             y = card.Bottom + (int)(10 * scale);
         }
         ResumeLayout();
+    }
+
+    int AddBugLink(Control card, int y)
+    {
+        var link = new SmoothLink { Text = "Report a bug", TextAlign = ContentAlignment.MiddleLeft, LinkBehavior = LinkBehavior.HoverUnderline, Font = body };
+        link.Bounds = new Rectangle((int)(14 * scale), y, (int)(110 * scale), (int)(24 * scale));
+        link.LinkClicked += delegate { App.OpenPage(App.BugsUrl, this); };
+        card.Controls.Add(link);
+        return link.Bottom;
     }
 
     int AddText(Control card, string text, Font font, Func<Color> color, int y, int width)

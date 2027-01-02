@@ -14,7 +14,7 @@ using Microsoft.Win32.SafeHandles;
 #if !STORE && !PUBLIC   // those versions get their number from their own files
 [assembly: System.Reflection.AssemblyTitle("DualSense Utility")]
 [assembly: System.Reflection.AssemblyProduct("DualSense Utility")]
-[assembly: System.Reflection.AssemblyVersion("5.7.0.0")]
+[assembly: System.Reflection.AssemblyVersion("5.8.0.0")]
 #endif
 
 class BatteryInfo
@@ -365,7 +365,9 @@ class LowBatteryAlerts
 // or the public download on GitHub (built with PUBLIC defined).
 static class App
 {
-#if STORE || PUBLIC
+#if STORE
+    public const string Name = "SofaPad Remote", Id = "SofaPad";   // "SofaPad" alone was taken in the Store
+#elif PUBLIC
     public const string Name = "SofaPad", Id = "SofaPad";
 #else
     // The Id stays the same when the name changes: the settings, the profiles and "Start with Windows" are saved under it.
@@ -375,6 +377,15 @@ static class App
     // Your Ko-fi page, for example "https://ko-fi.com/yourname". The "Support me" link is hidden while this is empty.
     // Store rule 10.8.2: donations must be voluntary, and donors must not get anything extra in the app.
     public static string SupportUrl = "https://ko-fi.com/danny001";
+
+    // Where people report bugs (the link in Help).
+    public const string BugsUrl = "https://github.com/danny00119/SofaPad/issues";
+
+    public static void OpenPage(string url, IWin32Window owner)
+    {
+        try { System.Diagnostics.Process.Start(url); }
+        catch (Exception) { MessageBox.Show(owner, "Could not open your browser. The address is:\n" + url, Name); }
+    }
 }
 
 static class Settings
@@ -1437,7 +1448,7 @@ class MainForm : SoftForm
                 Text = "Support me on Ko-fi", TextAlign = ContentAlignment.MiddleCenter, LinkBehavior = LinkBehavior.HoverUnderline,
                 Bounds = new Rectangle(S(80), S(SettingsHeight - 8), S(200), S(24))
             };
-            support.LinkClicked += delegate { OpenSupportPage(); };
+            support.LinkClicked += delegate { App.OpenPage(App.SupportUrl, this); };
             panel.Height += S(26);
             panel.Controls.Add(support);
         }
@@ -1857,12 +1868,6 @@ class MainForm : SoftForm
         HideMediaBar();
         UpdateSteamButton();
         ShowPointer();
-    }
-
-    void OpenSupportPage()
-    {
-        try { System.Diagnostics.Process.Start(App.SupportUrl); }
-        catch (Exception) { MessageBox.Show("Could not open your browser. The address is:\n" + App.SupportUrl, App.Name); }
     }
 
     void ResetHistory()
