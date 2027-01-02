@@ -1,4 +1,4 @@
-// Draws all DualSense Controller Info App artwork from scratch: the app icon, the Store tiles and the controller in the test window.
+// Draws all SofaPad artwork from scratch: the app icon, the Store tiles and the controller in the test window.
 // The controller is an original design. Only the button positions match the test window's highlights.
 // build-store.ps1 compiles and runs this. Usage: Art.exe <output folder>
 using System;

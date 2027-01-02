@@ -1,6 +1,6 @@
 using System.Reflection;
 
-[assembly: AssemblyTitle("DualSense Controller Info App")]
-[assembly: AssemblyProduct("DualSense Controller Info App")]
-[assembly: AssemblyDescription("Unofficial battery monitor and tester for DualSense controllers")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyTitle("SofaPad")]
+[assembly: AssemblyProduct("SofaPad")]
+[assembly: AssemblyDescription("Unofficial couch remote, battery monitor and tester for DualSense controllers")]
+[assembly: AssemblyVersion("5.7.0.0")]

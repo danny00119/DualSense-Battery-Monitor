@@ -273,17 +273,20 @@ static class PadOutput
     }
 }
 
-class TesterForm : Form
+class TesterForm : SoftForm
 {
     const float K = 0.66f;             // picture scale: image pixels to window units
     const int PicX = 20, PicY = 74;
-    static readonly Color Blue = Color.FromArgb(70, 190, 255), Green = Color.FromArgb(80, 200, 120), Orange = Color.FromArgb(240, 175, 60),
-        Red = Color.FromArgb(235, 80, 80), Grey = Color.FromArgb(165, 170, 182);
+    static Color Blue { get { return Theme.Accent; } }
+    static Color Green { get { return Theme.Good; } }
+    static Color Orange { get { return Theme.Warn; } }
+    static Color Red { get { return Theme.Bad; } }
+    static Color Grey { get { return Theme.Dim; } }
 
     readonly PadLink link = new PadLink();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 33 };
     readonly float scale;
-    readonly Bitmap picture;
+    Bitmap picture, behind;   // "behind" is its shadow and edge, which make it stand out from the card
     readonly Font small, normal;
     int nextY = 66;
     DateTime rumbleEnds = DateTime.MaxValue;
@@ -301,10 +304,10 @@ class TesterForm : Form
         this.scale = scale;
         Icon = icon;
         Text = "Test controller";
-        BackColor = Color.FromArgb(24, 26, 32);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         DoubleBuffered = true;
+        Tag = Area.Main;   // it draws its own cards
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(S(900), S(640));
         Font = new Font("Arial", 14 * scale, GraphicsUnit.Pixel);
@@ -312,15 +315,7 @@ class TesterForm : Form
         normal = new Font("Arial", 15, GraphicsUnit.Pixel);
 
         // Scaled once here, because doing it on every frame would be slow.
-        using (var original = new Bitmap(typeof(TesterForm).Assembly.GetManifestResourceStream("controller.png")))
-        {
-            picture = new Bitmap((int)(original.Width * K * scale), (int)(original.Height * K * scale));
-            using (Graphics g = Graphics.FromImage(picture))
-            {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.DrawImage(original, 0, 0, picture.Width, picture.Height);
-            }
-        }
+        LoadPicture();
 
         // In its standard rumble mode the controller itself makes the left side deep and strong and the right side light and fast.
         AddButton("Rumble: left (deep)", delegate { Rumble(255, 0, "deep, strong rumble on the left"); });
@@ -345,10 +340,28 @@ class TesterForm : Form
 
     int S(float v) { return (int)(v * scale); }
 
+    protected override void ThemeChanged() { messageColor = Theme.Dim; LoadPicture(); base.ThemeChanged(); }
+
+    void LoadPicture()
+    {
+        if (picture != null) picture.Dispose();
+        using (var original = new Bitmap(typeof(TesterForm).Assembly.GetManifestResourceStream("controller.png")))
+        {
+            if (Theme.IsController) PadPaint.Apply(original);
+            picture = new Bitmap((int)(original.Width * K * scale), (int)(original.Height * K * scale));
+            using (Graphics g = Graphics.FromImage(picture))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(original, 0, 0, picture.Width, picture.Height);
+            }
+        }
+        if (behind != null) behind.Dispose();
+        using (Theme.In(Area.Main)) using (Theme.InCard(8 - PicY, 624)) behind = PadShadow.Make(picture, scale);
+    }
+
     void AddButton(string text, EventHandler click)
     {
-        var b = new SmoothButton { Text = text, FlatStyle = FlatStyle.Flat, ForeColor = Color.White, BackColor = Color.FromArgb(36, 39, 48) };
-        b.FlatAppearance.BorderColor = Color.FromArgb(85, 90, 102);
+        var b = new SmoothButton { Text = text, Tag = new CardSpot(Area.Main, () => new Rectangle(S(652), S(8), S(240), S(624))) };
         b.Bounds = new Rectangle(S(660), S(nextY), S(220), S(34));
         b.Click += click;
         Controls.Add(b);
@@ -476,7 +489,7 @@ class TesterForm : Form
         timer.Dispose();
         ResetOutputs();   // leave the controller the way it normally is
         link.Dispose();
-        picture.Dispose(); small.Dispose(); normal.Dispose();
+        picture.Dispose(); behind.Dispose(); small.Dispose(); normal.Dispose();
         base.OnFormClosed(e);
     }
 
@@ -504,44 +517,62 @@ class TesterForm : Form
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        Graphics g = e.Graphics;
-        g.DrawImageUnscaled(picture, S(PicX), S(PicY));
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-        g.ScaleTransform(scale, scale);
-
-        PadState s = link.State;
-        PadDevice d = link.Device;
-        int seen = link.WithSeen(x => x.Buttons);
-        using (var grey = new SolidBrush(Grey))
-            g.DrawString(d == null ? "No controller found. Connect it by USB or Bluetooth." : d.Name + "  \u00B7  " + d.Connection, normal, d == null ? grey : Brushes.White, 20, 14);
-        g.DrawString("Outputs", normal, Brushes.White, 658, 34);
-
-        foreach (KeyValuePair<PadButton, RectangleF> spot in Spots)
+        using (Theme.In(this))
         {
-            bool down = s != null && Has(s.Buttons, spot.Key);
-            if (!down && !Has(seen, spot.Key)) continue;
-            using (GraphicsPath path = Rounded(spot.Value))
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.ScaleTransform(scale, scale);
+            Theme.DrawCard(g, 8, 8, 636, 624);
+            Theme.DrawCard(g, 652, 8, 240, 624);
+            using (Theme.InCard(8, 624)) DrawAll(g);
+        }
+    }
+
+    void DrawAll(Graphics g)
+    {
+        {
+            g.ResetTransform();
+            g.DrawImageUnscaled(behind, S(PicX) - (behind.Width - picture.Width) / 2, S(PicY) - (behind.Height - picture.Height) / 2);
+            g.DrawImageUnscaled(picture, S(PicX), S(PicY));
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            g.ScaleTransform(scale, scale);
+
+            PadState s = link.State;
+            PadDevice d = link.Device;
+            int seen = link.WithSeen(x => x.Buttons);
+            using (Brush text = Theme.Ink(() => Theme.Text))
+            using (Brush grey = Theme.Ink(() => Grey))
             {
-                if (down) using (var fill = new SolidBrush(Color.FromArgb(150, Blue))) g.FillPath(fill, path);
-                using (var pen = new Pen(down ? Blue : Green, 2.5f)) g.DrawPath(pen, path);
+                g.DrawString(d == null ? "No controller found. Connect it by USB or Bluetooth." : d.Name + "  \u00B7  " + d.Connection, normal, d == null ? grey : text, 20, 18);
+                g.DrawString("Outputs", normal, text, 658, 24);
             }
-        }
 
-        DrawTrigger(g, "L2", s == null ? 0 : s.L2, 90, Has(seen, PadButton.L2));
-        DrawTrigger(g, "R2", s == null ? 0 : s.R2, 440, Has(seen, PadButton.R2));
-        if (s != null)
-        {
-            DrawStick(g, 363, Axis(s.LX), Axis(s.LY));
-            DrawStick(g, 661, Axis(s.RX), Axis(s.RY));
-            for (int i = 0; i < 2; i++)
-                if (s.Touching[i])
+            foreach (KeyValuePair<PadButton, RectangleF> spot in Spots)
+            {
+                bool down = s != null && Has(s.Buttons, spot.Key);
+                if (!down && !Has(seen, spot.Key)) continue;
+                using (GraphicsPath path = Rounded(spot.Value))
                 {
-                    float tx = X(342 + s.Touch[i].X / 1919f * 340), ty = Y(221 + s.Touch[i].Y / 1079f * 190);
-                    using (var dot = new SolidBrush(i == 0 ? Blue : Orange)) g.FillEllipse(dot, tx - 9, ty - 9, 18, 18);
+                    if (down) using (var fill = new SolidBrush(Color.FromArgb(150, Blue))) g.FillPath(fill, path);
+                    using (var pen = new Pen(down ? Blue : Green, 2.5f)) g.DrawPath(pen, path);
                 }
+            }
+
+            DrawTrigger(g, "L2", s == null ? 0 : s.L2, 90, Has(seen, PadButton.L2));
+            DrawTrigger(g, "R2", s == null ? 0 : s.R2, 440, Has(seen, PadButton.R2));
+            if (s != null)
+            {
+                DrawStick(g, 363, Axis(s.LX), Axis(s.LY));
+                DrawStick(g, 661, Axis(s.RX), Axis(s.RY));
+                for (int i = 0; i < 2; i++)
+                    if (s.Touching[i])
+                    {
+                        float tx = X(342 + s.Touch[i].X / 1919f * 340), ty = Y(221 + s.Touch[i].Y / 1079f * 190);
+                        using (var dot = new SolidBrush(i == 0 ? Blue : Orange)) g.FillEllipse(dot, tx - 9, ty - 9, 18, 18);
+                    }
+            }
+            DrawSummary(g, s, seen);
         }
-        DrawSummary(g, s, seen);
     }
 
     static GraphicsPath Rounded(RectangleF r)
@@ -559,17 +590,24 @@ class TesterForm : Form
 
     void DrawTrigger(Graphics g, string name, int value, int x, bool tested)
     {
-        using (var back = new SolidBrush(Color.FromArgb(50, 54, 64))) g.FillRectangle(back, x, 52, 120, 12);
-        using (var fill = new SolidBrush(Blue)) g.FillRectangle(fill, x, 52, 120 * value / 255f, 12);
-        if (tested) using (var pen = new Pen(Green, 2)) g.DrawRectangle(pen, x, 52, 120, 12);
-        g.DrawString(name, small, Brushes.White, x - 26, 48);
-        g.DrawString(value * 100 / 255 + "%", small, Brushes.White, x + 124, 48);
+        using (Theme.At(58))
+        using (var back = new SolidBrush(Theme.Control))
+        using (GraphicsPath bar = PadIcons.Box(x, 52, 120, 12, 12, 12))
+        {
+            g.FillPath(back, bar);
+            if (value > 0)
+                using (GraphicsPath part = PadIcons.Box(x, 52, Math.Max(12, 120 * value / 255f), 12, 12, 12))
+                using (var fill = new SolidBrush(Blue)) g.FillPath(fill, part);
+            if (tested) using (var pen = new Pen(Green, 2)) g.DrawPath(pen, bar);
+        }
+        Theme.DrawLine(g, name, small, () => Theme.Text, x - 26, 49);
+        Theme.DrawLine(g, value * 100 / 255 + "%", small, () => Theme.Text, x + 124, 49);
     }
 
     void DrawStick(Graphics g, float imageX, float dx, float dy)
     {
         float cx = X(imageX) + dx * 24, cy = Y(516) + dy * 24, r = 25;
-        using (var fill = new SolidBrush(Color.FromArgb(200, 20, 30, 50))) g.FillEllipse(fill, cx - r, cy - r, 2 * r, 2 * r);
+        using (var fill = new SolidBrush(Color.FromArgb(200, Theme.IsController ? Theme.Mix(Theme.WindowAt(0.5), Color.Black, 0.5) : Color.FromArgb(20, 30, 50)))) g.FillEllipse(fill, cx - r, cy - r, 2 * r, 2 * r);
         using (var pen = new Pen(Blue, 3)) g.DrawEllipse(pen, cx - r, cy - r, 2 * r, 2 * r);
     }
 
@@ -583,23 +621,22 @@ class TesterForm : Form
         if (!link.WithSeen(x => x.Motion)) missing.Add("turning the controller");
         const int total = 23;
 
-        using (var color = new SolidBrush(messageColor)) g.DrawString(message, normal, color, new RectangleF(20, 496, 620, 24));
-        using (var grey = new SolidBrush(Grey))
-        using (var green = new SolidBrush(Green))
+        using (Theme.At(506)) using (var color = new SolidBrush(Theme.Readable(messageColor, Theme.Card, 4))) g.DrawString(message, normal, color, new RectangleF(20, 496, 620, 24));
+        using (Brush grey = Theme.Ink(() => Grey))
         {
-            if (missing.Count == 0) g.DrawString("All 23 inputs work.", normal, green, 20, 520);
+            if (missing.Count == 0) Theme.DrawLine(g, "All 23 inputs work.", normal, () => Green, 20, 520);
             else
             {
-                g.DrawString("Inputs working: " + (total - missing.Count) + " of " + total, normal, Brushes.White, 20, 520);
+                Theme.DrawLine(g, "Inputs working: " + (total - missing.Count) + " of " + total, normal, () => Theme.Text, 20, 520);
                 g.DrawString("Still to try: " + string.Join(", ", missing.ToArray()), small, grey, new RectangleF(20, 542, 620, 56));
             }
             if (s != null)
             {
                 bool headphones = (s.Jack & 1) != 0, mic = (s.Jack & 2) != 0;
-                g.DrawString(string.Format(System.Globalization.CultureInfo.InvariantCulture, "Left stick {0:0}, {1:0}    Right stick {2:0}, {3:0}    Tilt {4:0.0}, {5:0.0}, {6:0.0} g    Headset: {7}",
+                Theme.DrawLine(g, string.Format(System.Globalization.CultureInfo.InvariantCulture, "Left stick {0:0}, {1:0}    Right stick {2:0}, {3:0}    Tilt {4:0.0}, {5:0.0}, {6:0.0} g    Headset: {7}",
                     Axis(s.LX) * 100, Axis(s.LY) * 100, Axis(s.RX) * 100, Axis(s.RY) * 100,
                     s.Accel[0] / 8192f, s.Accel[1] / 8192f, s.Accel[2] / 8192f,
-                    headphones ? (mic ? "with microphone" : "headphones") : "none"), small, grey, 20, 606);
+                    headphones ? (mic ? "with microphone" : "headphones") : "none"), small, () => Grey, 20, 606);
             }
         }
     }
@@ -619,5 +656,192 @@ class TesterForm : Form
             case PadButton.Mute: return "mute button";
             default: return b.ToString();
         }
+    }
+}
+
+// A soft shadow and a thin edge in the shape of the controller, a little larger than its picture. Without them
+// a light controller can hardly be seen on a light card, and a dark one on a dark card.
+static class PadShadow
+{
+    public static Bitmap Make(Bitmap picture, float scale)
+    {
+        int room = (int)(14 * scale), width = picture.Width + 2 * room, height = picture.Height + 2 * room, down = (int)(5 * scale);
+        var shape = new float[width * height];
+        var pixels = new int[picture.Width * picture.Height];
+        var all = new Rectangle(0, 0, picture.Width, picture.Height);
+        System.Drawing.Imaging.BitmapData data = picture.LockBits(all, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        System.Runtime.InteropServices.Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+        picture.UnlockBits(data);
+        for (int y = 0; y < picture.Height; y++)
+            for (int x = 0; x < picture.Width; x++) shape[(y + room) * width + x + room] = (pixels[y * picture.Width + x] >> 24 & 255) / 255f;
+        float[] edge = Blur(shape, width, height, Math.Max(1, (int)Math.Round(scale))), shadow = Blur(shape, width, height, (int)(4 * scale));
+
+        var result = new int[width * height];
+        for (int y = 0; y < height; y++)
+        {
+            Color line, shade;
+            double dark;
+            using (Theme.At((y - room) / scale))
+            {
+                // On a light card it takes a little of the background's colour, so it does not look dirty.
+                line = Theme.Dark ? Theme.Mix(Theme.Card, Color.White, 0.5) : Theme.Mix(Theme.WindowAt((y - room) / (double)picture.Height), Color.FromArgb(30, 24, 40), 0.55);
+                shade = Theme.Dark ? Color.Black : line;
+                dark = Theme.Dark ? 0.6 : 0.5;
+            }
+            for (int x = 0; x < width; x++)
+            {
+                int i = y * width + x;
+                double s = y < down ? 0 : shadow[i - down * width] * dark, e = Math.Min(1, edge[i] * 3.5) * 0.8, a = e + s * (1 - e);
+                if (a > 0.004) result[i] = Color.FromArgb((int)(a * 255), Theme.Mix(shade, line, e / a)).ToArgb();
+            }
+        }
+        var b = new Bitmap(width, height);
+        data = b.LockBits(new Rectangle(0, 0, width, height), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        System.Runtime.InteropServices.Marshal.Copy(result, 0, data.Scan0, result.Length);
+        b.UnlockBits(data);
+        return b;
+    }
+
+    // The average of the pixels around each one, sideways and then down, three times: that looks like a real soft shadow.
+    static float[] Blur(float[] from, int width, int height, int size)
+    {
+        float[] now = from;
+        for (int pass = 0; pass < 6; pass++)
+        {
+            bool across = pass % 2 == 0;
+            int lines = across ? height : width, length = across ? width : height, step = across ? 1 : width, next = across ? width : 1;
+            var to = new float[now.Length];
+            for (int l = 0; l < lines; l++)
+            {
+                float sum = 0;
+                for (int i = -size; i < length; i++)
+                {
+                    if (i + size < length) sum += now[l * next + (i + size) * step];
+                    if (i - size - 1 >= 0) sum -= now[l * next + (i - size - 1) * step];
+                    if (i >= 0) to[l * next + i * step] = sum / (2 * size + 1);
+                }
+            }
+            now = to;
+        }
+        return now;
+    }
+}
+
+// Gives the picture of the controller the colours of the theme: grips, middle, touchpad and lights.
+// Each pixel keeps its light and shade, so soft edges stay soft. All positions are for a picture of 925 x 630.
+static class PadPaint
+{
+    public static void Apply(Bitmap picture)
+    {
+        int width = picture.Width, height = picture.Height;
+        var all = new Rectangle(0, 0, width, height);
+        System.Drawing.Imaging.BitmapData data = picture.LockBits(all, System.Drawing.Imaging.ImageLockMode.ReadWrite, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var pixels = new int[width * height];
+        System.Runtime.InteropServices.Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+        var accents = new Color[width];   // it fades from left to right, the rest from top to bottom
+        for (int x = 0; x < width; x++) accents[x] = Theme.Fade(Theme.AccentPart) == null ? Theme.UsedAccent : Theme.PartAt(Theme.AccentPart, (x - 180) / 560.0);
+        var hues = Array.ConvertAll(accents, a => a.GetHue());
+        var strengths = Array.ConvertAll(accents, a => Strength(a));
+        // Lights that are too much like the middle become paler, so the sticks and the button between them can still be seen.
+        for (int x = 0; x < width; x++)
+            for (int i = 0; i < 12 && Theme.Contrast(FromHue(hues[x], strengths[x], 1), Theme.WindowAt(0.35)) < 3; i++) strengths[x] *= 0.85f;
+        for (int y = 0; y < height; y++)
+        {
+            Color middle = Theme.WindowAt((y - 200) / 230.0), grip = Theme.PartAt(0, y / 600.0);
+            double bright = Lightness(grip);
+            bool lightGrips = bright > 0.5;
+            Color grips = Visible(grip), pad = Visible(Theme.PartAt(2, (y - 15) / 200.0));
+            // Lines and buttons on the grips: dark on light ones and lighter on dark ones.
+            Color detail = Theme.Mix(Theme.Mix(grips, Color.White, 0.2), Color.FromArgb(22, 28, 44), bright);
+            for (int x = 0; x < width; x++)
+            {
+                int i = y * width + x;
+                Color c = Color.FromArgb(pixels[i]);
+                if (c.A == 0) continue;
+                float value = Math.Max(c.R, Math.Max(c.G, c.B)) / 255f, color = Strength(c), light = (0.3f * c.R + 0.59f * c.G + 0.11f * c.B) / 255f;
+                Color plain = Plain(x, y, light, grips, middle, pad, detail, lightGrips);
+                double lit = Step(0.25, 0.45, value) * Step(0.35, 0.6, color);
+                double own = OwnColor(x, y);
+                if (own > 0) plain = Theme.Mix(Plain(x, y, 0.37f - 0.17f * y / 630, grips, middle, pad, detail, lightGrips), c, own);
+                else if (lit > 0) plain = Theme.Mix(plain, FromHue(hues[x], Math.Min(1, strengths[x] * color / 0.85f), value), lit);
+                pixels[i] = Color.FromArgb(c.A, plain).ToArgb();
+            }
+        }
+        System.Runtime.InteropServices.Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+        picture.UnlockBits(data);
+    }
+
+#if PUBLIC || STORE
+    // The app's own drawing (Store\Art.cs): a dark body, a darker touchpad, and buttons that are darker still.
+    static Color Plain(int x, int y, float light, Color grips, Color middle, Color pad, Color detail, bool lightGrips)
+    {
+        if (x > 292 && x < 633 && y > 20 && y < 212) return pad;
+        double body = 0.37 - 0.17 * y / 630, part = light / body;
+        bool inside = Inside(x, y);
+        Color shell = Shade(Theme.Mix(grips, middle, Middle(x, y)), 1.06 - 0.16 * y / 630);
+        if (part > 1.25) return Theme.Mix(shell, lightGrips ? Color.FromArgb(120, 126, 142) : Color.White, Step(1.25, 2, part) * 0.45);   // the outline
+        return Theme.Mix(inside ? Shade(middle, 0.5) : detail, shell, Step(0.5, 0.85, part));
+    }
+
+    // 0 on the grips, 1 in the middle, with a soft edge.
+    static double Middle(int x, int y) { return y < 213 ? 0 : Step(-1.5, 1.5, Math.Min(x, 925 - x) - Edge(y) - 12); }
+
+    // The four round buttons have their own colours.
+    static double OwnColor(int x, int y)
+    {
+        double most = 0;
+        foreach (Point p in new[] { new Point(756, 117), new Point(689, 185), new Point(823, 185), new Point(756, 252) })
+            most = Math.Max(most, 1 - Step(28.5, 31, Math.Sqrt((x - p.X) * (x - p.X) + (y - p.Y) * (y - p.Y))));
+        return most;
+    }
+#else
+    static Color Plain(int x, int y, float light, Color grips, Color middle, Color pad, Color detail, bool lightGrips)
+    {
+        bool inside = Inside(x, y);
+        double side = Math.Min(x, 925 - x);
+        bool touchpad = y < 216 && side > 274 + (y - 30) * 0.14;
+        Color bright = Shade(touchpad ? pad : grips, 0.35 + 0.7 * light);
+        Color dark = inside ? Shade(middle, Math.Min(2, 0.45 + light * 4.5)) : Shade(detail, 0.8 + light * 1.4);
+        return Theme.Mix(dark, bright, Step(0.24, 0.8, light));
+    }
+
+    static double OwnColor(int x, int y) { return 0; }
+#endif
+
+    // How far from the side the middle begins, a little outside its real edge.
+    static double Edge(int y)
+    {
+        int[] down = { 0, 130, 150, 217, 270, 330, 400, 480, 630 }, from = { 262, 264, 272, 272, 215, 180, 145, 110, 60 };
+        int i = 1;
+        while (i < down.Length - 1 && y > down[i]) i++;
+        return from[i - 1] + (from[i] - from[i - 1]) * (y - down[i - 1]) / (double)(down[i] - down[i - 1]);
+    }
+
+    static bool Inside(int x, int y) { return Math.Min(x, 925 - x) > Edge(y); }
+
+    // 0 = dark, 1 = light, and smooth between them so a fade has no edge in it.
+    static double Lightness(Color c) { return Step(4, 9, Theme.Contrast(c, Color.Black)); }
+
+    // The cards behind the controller have the colour of the grips too, so it is made a little lighter than them.
+    static Color Visible(Color c) { return Theme.Mix(c, Color.White, 0.13 + 0.47 * Lightness(c)); }
+
+    static double Step(double from, double to, double x)
+    {
+        double t = Math.Max(0, Math.Min(1, (x - from) / (to - from)));
+        return t * t * (3 - 2 * t);
+    }
+
+    static Color Shade(Color c, double by) { return Color.FromArgb((int)Math.Min(255, c.R * by), (int)Math.Min(255, c.G * by), (int)Math.Min(255, c.B * by)); }
+
+    static float Strength(Color c)
+    {
+        int most = Math.Max(c.R, Math.Max(c.G, c.B)), least = Math.Min(c.R, Math.Min(c.G, c.B));
+        return most == 0 ? 0 : (most - least) / (float)most;
+    }
+
+    public static Color FromHue(float hue, float strength, float value)
+    {
+        Func<int, int> part = n => { double k = (n + hue / 60) % 6; return (int)(255 * value * (1 - strength * Math.Max(0, Math.Min(1, Math.Min(k, 4 - k))))); };
+        return Color.FromArgb(part(5), part(3), part(1));
     }
 }

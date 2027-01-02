@@ -11,6 +11,12 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
+#if !STORE && !PUBLIC   // those versions get their number from their own files
+[assembly: System.Reflection.AssemblyTitle("DualSense Utility")]
+[assembly: System.Reflection.AssemblyProduct("DualSense Utility")]
+[assembly: System.Reflection.AssemblyVersion("5.7.0.0")]
+#endif
+
 class BatteryInfo
 {
     public string Id;             // Key when it is known, otherwise the device path
@@ -233,6 +239,26 @@ static class Native
     public static extern bool WriteFile(SafeFileHandle h, byte[] data, int count, out int written, IntPtr overlapped);
     [DllImport("kernel32.dll")] public static extern bool CancelIoEx(SafeFileHandle h, IntPtr overlapped);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    // Windows normally only lets the app in front do this. Joining that app's input for a moment allows it.
+    public static void BringToFront(IntPtr window)
+    {
+        if (SetForegroundWindow(window) && GetForegroundWindow() == window) return;
+        uint other = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero), own = GetCurrentThreadId();
+        bool joined = other != 0 && other != own && AttachThreadInput(own, other, true);
+        BringWindowToTop(window);
+        SetForegroundWindow(window);
+        if (joined) AttachThreadInput(own, other, false);
+    }
+
+    [StructLayout(LayoutKind.Sequential)] public struct Box { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr target, int flags);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr window);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool join);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr window, int id);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr icon);
@@ -340,9 +366,10 @@ class LowBatteryAlerts
 static class App
 {
 #if STORE || PUBLIC
-    public const string Name = "DualSense Controller Info App", Id = "ControllerInfo";
+    public const string Name = "SofaPad", Id = "SofaPad";
 #else
-    public const string Name = "DualSense Battery", Id = "DualSenseBattery";
+    // The Id stays the same when the name changes: the settings, the profiles and "Start with Windows" are saved under it.
+    public const string Name = "DualSense Utility", Id = "DualSenseBattery";
 #endif
 
     // Your Ko-fi page, for example "https://ko-fi.com/yourname". The "Support me" link is hidden while this is empty.
@@ -383,15 +410,202 @@ static class Settings
         get { return Math.Max(10, Get("Threshold", 10) / 10 * 10); }   // earlier versions saved 5, 15, 25 or 35
         set { Registry.SetValue(AppKey, "Threshold", value); }
     }
+    public static bool Grid
+    {
+        get { return Get("Grid", 0) != 0; }
+        set { Registry.SetValue(AppKey, "Grid", value ? 1 : 0); }
+    }
+    public static bool ColorBlind
+    {
+        get { return Get("ColorBlind", 0) != 0; }
+        set { Registry.SetValue(AppKey, "ColorBlind", value ? 1 : 0); }
+    }
     public static Color TrayColor   // while on battery with a good charge
     {
         get { return Color.FromArgb(Get("TrayColor", MainForm.DefaultTrayColor.ToArgb())); }
         set { Registry.SetValue(AppKey, "TrayColor", value.ToArgb()); }
     }
+    static int GetSpeed(string name) { return Math.Max(MouseSpeed.Slowest, Math.Min(MouseSpeed.Fastest, Get(name, MouseSpeed.Normal))); }
+    public static MouseSpeed LoadMouseSpeed()
+    {
+        return new MouseSpeed { Stick = GetSpeed("MouseStickSpeed"), Touchpad = GetSpeed("MouseTouchpadSpeed"), Scroll = GetSpeed("MouseScrollSpeed"),
+            Pointer = Math.Max(BigPointer.Normal, Math.Min(BigPointer.Largest, Get("MousePointerSize", 200))) };
+    }
+    public static void SaveMouseSpeed(MouseSpeed s)
+    {
+        Registry.SetValue(AppKey, "MouseStickSpeed", s.Stick);
+        Registry.SetValue(AppKey, "MouseTouchpadSpeed", s.Touchpad);
+        Registry.SetValue(AppKey, "MouseScrollSpeed", s.Scroll);
+        Registry.SetValue(AppKey, "MousePointerSize", s.Pointer);
+    }
+    public static bool PointerChanged
+    {
+        get { return Get("PointerChanged", 0) != 0; }
+        set { Registry.SetValue(AppKey, "PointerChanged", value ? 1 : 0); }
+    }
     public static Keys Hotkey
     {
         get { return (Keys)Get("Hotkey", (int)(Keys.Control | Keys.Alt | Keys.B)); }
         set { Registry.SetValue(AppKey, "Hotkey", (int)value); }
+    }
+    public static bool TrayIcon
+    {
+        get { return Get("TrayIcon", 1) != 0; }
+        set { Registry.SetValue(AppKey, "TrayIcon", value ? 1 : 0); }
+    }
+    public static ThemeChoice Theme
+    {
+        get { int t = Get("Theme", 0); return global::Theme.Exists((ThemeChoice)t) ? (ThemeChoice)t : ThemeChoice.System; }
+        set { Registry.SetValue(AppKey, "Theme", (int)value); }
+    }
+    static string ColorName(ThemeChoice theme, int part) { return "Theme" + theme + (part >= global::Theme.FadeOf ? "Fade" : "") + (part % global::Theme.FadeOf == 0 ? "Grips" : part % global::Theme.FadeOf == 1 ? "Middle" : part % global::Theme.FadeOf == 2 ? "Touchpad" : "Accent"); }
+    public static void LoadOutline(string name, Outline line)
+    {
+        line.On = Get(name, 0) != 0;
+        line.Width = Math.Max(0, Math.Min(Outline.Widths.Length - 1, Get(name + "Width", 1)));
+        int color = Get(name + "Color", 0);   // 0 = automatic
+        line.Color = color == 0 ? (Color?)null : Color.FromArgb(255, Color.FromArgb(color));
+    }
+
+    public static void SaveOutline(string name, Outline line)
+    {
+        Registry.SetValue(AppKey, name, line.On ? 1 : 0);
+        Registry.SetValue(AppKey, name + "Width", line.Width);
+        Registry.SetValue(AppKey, name + "Color", line.Color == null ? 0 : line.Color.Value.ToArgb());
+    }
+
+    // Up to version 4.9.1 there was a theme called "My theme" with the same number as Custom now. Its colours are now those of Vice 1.
+    static void RemoveMyTheme()
+    {
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AppPath, true))
+        {
+            if (key == null) return;
+            bool found = false;
+            foreach (string name in key.GetValueNames()) if (name.StartsWith("ThemeMine")) { key.DeleteValue(name, false); found = true; }
+            if (found && Get("Theme", 0) == 7) Theme = ThemeChoice.Vice1;
+        }
+    }
+
+    // The user's copies of themes: the name, and then the colours to go back to with "Reset".
+    public static void SaveThemeCopy(ThemeChoice t)
+    {
+        global::Theme.CopiedTheme copy = global::Theme.Copies[(int)t];
+        Registry.SetValue(AppKey, "ThemeCopy" + (int)t, copy.Name + "|" + string.Join(",", Array.ConvertAll(copy.Colors, c => c.ToString())));
+    }
+
+    public static void DeleteThemeCopy(ThemeChoice t)
+    {
+        for (int part = 0; part < global::Theme.AllParts; part++) { SaveThemeColor(t, part, null); global::Theme.SetChange(t, part, null); }
+        global::Theme.Copies[(int)t] = null;
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AppPath, true)) if (key != null) key.DeleteValue("ThemeCopy" + (int)t, false);
+    }
+
+    static void LoadThemeCopies()
+    {
+        for (int t = global::Theme.Names.Length; t < global::Theme.Copies.Length; t++)
+        {
+            string[] saved = (Registry.GetValue(AppKey, "ThemeCopy" + t, "") as string ?? "").Split('|');
+            var colors = new List<int>();
+            int color;
+            if (saved.Length == 2) foreach (string c in saved[1].Split(',')) if (int.TryParse(c, out color)) colors.Add(color);
+            global::Theme.Copies[t] = colors.Count == global::Theme.AllParts ? new global::Theme.CopiedTheme { Name = saved[0], Colors = colors.ToArray() } : null;
+        }
+    }
+
+    public static void LoadThemeColors()
+    {
+        RemoveMyTheme();
+        LoadThemeCopies();
+        foreach (ThemeChoice t in global::Theme.All.FindAll(x => x >= ThemeChoice.Default1))
+            for (int part = 0; part < global::Theme.AllParts; part++)
+            {
+                int color = Get(ColorName(t, part), 0);   // a saved colour is never 0, because it is not see-through
+                global::Theme.SetChange(t, part, color == 0 ? (Color?)null : color == global::Theme.NoFade.ToArgb() ? global::Theme.NoFade : Color.FromArgb(255, Color.FromArgb(color)));
+            }
+        // Before version 5 the built-in themes could be changed. Such a theme becomes a copy, and the original comes back.
+        for (ThemeChoice t = ThemeChoice.Default1; t < ThemeChoice.Custom; t++)
+        {
+            bool changed = false;
+            for (int part = 0; part < global::Theme.AllParts; part++) changed |= global::Theme.GetChange(t, part) != null;
+            ThemeChoice? copy = changed ? global::Theme.MakeCopy(t) : null;
+            if (copy == null) continue;
+            SaveThemeCopy(copy.Value);
+            if (Theme == t) Theme = copy.Value;
+            for (int part = 0; part < global::Theme.AllParts; part++) { SaveThemeColor(t, part, null); global::Theme.SetChange(t, part, null); }
+        }
+    }
+    public static void SaveThemeColor(ThemeChoice theme, int part, Color? color)
+    {
+        if (color != null) { Registry.SetValue(AppKey, ColorName(theme, part), color.Value.ToArgb()); return; }
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AppPath, true)) if (key != null) key.DeleteValue(ColorName(theme, part), false);
+    }
+    public static Color Accent
+    {
+        get { return Color.FromArgb(255, Color.FromArgb(Get("Accent", global::Theme.DefaultAccent.ToArgb()))); }
+        set { Registry.SetValue(AppKey, "Accent", value.ToArgb()); }
+    }
+    static int GetLimited(string name, int normal, int least, int most) { return Math.Max(least, Math.Min(most, Get(name, normal))); }
+    public static Look LoadLook()
+    {
+        return new Look
+        {
+            Size = GetLimited("AppSize", 100, Look.Smallest, Look.Largest),
+            PlayTime = Get("ShowPlayTime", 1) != 0, DrainRate = Get("ShowDrainRate", 1) != 0, Health = Get("ShowHealth", 1) != 0,
+            Compact = Get("Compact", 0) != 0, CompactOnTop = Get("CompactOnTop", 1) != 0, Panes = Get("Panes", 1) != 0,
+            CompactSize = GetLimited("CompactSize", 100, CompactForm.Smallest, CompactForm.Largest), CompactOpacity = GetLimited("CompactOpacity", 100, 30, 100)
+        };
+    }
+    public static void SaveLook(Look l)
+    {
+        Registry.SetValue(AppKey, "AppSize", l.Size);
+        Registry.SetValue(AppKey, "ShowPlayTime", l.PlayTime ? 1 : 0);
+        Registry.SetValue(AppKey, "ShowDrainRate", l.DrainRate ? 1 : 0);
+        Registry.SetValue(AppKey, "ShowHealth", l.Health ? 1 : 0);
+        Registry.SetValue(AppKey, "Compact", l.Compact ? 1 : 0);
+        Registry.SetValue(AppKey, "CompactOnTop", l.CompactOnTop ? 1 : 0);
+        Registry.SetValue(AppKey, "Panes", l.Panes ? 1 : 0);
+        Registry.SetValue(AppKey, "CompactSize", l.CompactSize);
+        Registry.SetValue(AppKey, "CompactOpacity", l.CompactOpacity);
+    }
+    public static Point? CompactPlace
+    {
+        get { int x = Get("CompactX", int.MinValue), y = Get("CompactY", int.MinValue); return x == int.MinValue || y == int.MinValue ? (Point?)null : new Point(x, y); }
+        set { Registry.SetValue(AppKey, "CompactX", value.Value.X); Registry.SetValue(AppKey, "CompactY", value.Value.Y); }
+    }
+    public static int OverlaySize
+    {
+        get { return Math.Max(ControlsOverlay.Smallest, Math.Min(1000, Get("OverlaySize", ControlsOverlay.Normal))); }
+        set { Registry.SetValue(AppKey, "OverlaySize", value); }
+    }
+    public static bool MediaBar
+    {
+        get { return Get("MediaBar", 1) != 0; }
+        set { Registry.SetValue(AppKey, "MediaBar", value ? 1 : 0); }
+    }
+    public static bool PSOpensSteam
+    {
+        get { return Get("PSOpensSteam", 0) != 0; }
+        set { Registry.SetValue(AppKey, "PSOpensSteam", value ? 1 : 0); }
+    }
+    public static bool KeyboardSounds
+    {
+        get { return Get("KeyboardSounds", 1) != 0; }
+        set { Registry.SetValue(AppKey, "KeyboardSounds", value ? 1 : 0); }
+    }
+    public static int KeyboardStyle
+    {
+        get { return Math.Max(0, Math.Min(KeySounds.Styles.Length - 1, Get("KeyboardStyle", 0))); }
+        set { Registry.SetValue(AppKey, "KeyboardStyle", value); }
+    }
+    public static int KeyboardVolume
+    {
+        get { return Math.Max(0, Math.Min(100, Get("KeyboardVolume", 50))); }
+        set { Registry.SetValue(AppKey, "KeyboardVolume", value); }
+    }
+    public static Keys OverlayHotkey
+    {
+        get { return (Keys)Get("OverlayHotkey", (int)(Keys.Control | Keys.Shift | Keys.F1)); }
+        set { Registry.SetValue(AppKey, "OverlayHotkey", (int)value); }
     }
     // Battery history, one entry per controller
     static string ControllerKey(string key) { return AppKey + @"\Controllers\" + key; }
@@ -426,21 +640,65 @@ static class Settings
 }
 
 #if !STORE   // Store apps are started from the Start menu, not from an exe a shortcut could point to
-static class DesktopShortcut
+static class Shortcuts
 {
-    public static string File = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), App.Name + ".lnk");
+    public static string Desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), App.Name + ".lnk");
+    public static string Start = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), App.Name + ".lnk");
+    public static string TaskbarFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
 
-    public static bool Exists { get { return System.IO.File.Exists(File); } }
-
-    public static void Create()
+    public static void Create(string file)
     {
         var link = (IShellLinkW)new ShellLink();
         link.SetPath(Application.ExecutablePath);
         link.SetWorkingDirectory(Path.GetDirectoryName(Application.ExecutablePath));
-        ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(File, true);
+        ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(file, true);
     }
 
-    public static void Delete() { System.IO.File.Delete(File); }
+    // The app was called "DualSense Battery" before. Its own shortcut gets the new name.
+    // Its exe was DualSenseBattery.exe, in the same folder as dsu.exe is now.
+    public static void TakeNewName(string file)
+    {
+        string old = Path.Combine(Path.GetDirectoryName(file), "DualSense Battery.lnk");
+        try
+        {
+            if (!File.Exists(old)) return;
+            string target = Target(old), before = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "DualSenseBattery.exe");
+            if (!string.Equals(target, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase) && !string.Equals(target, before, StringComparison.OrdinalIgnoreCase)) return;
+            if (File.Exists(file)) File.Delete(old); else File.Move(old, file);   // Refresh then points it to this exe
+        }
+        catch (Exception) { }   // the old one still works
+    }
+
+    // After the exe was moved.
+    public static void Refresh(string file)
+    {
+        try { if (File.Exists(file) && !string.Equals(Target(file), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) Create(file); }
+        catch (Exception) { }   // it still works as before
+    }
+
+    static string Target(string file)
+    {
+        var link = (IShellLinkW)new ShellLink();
+        ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(file, 0);
+        var path = new System.Text.StringBuilder(1024);
+        link.GetPath(path, path.Capacity, IntPtr.Zero, 0);
+        return path.ToString();
+    }
+
+    // Windows keeps a shortcut in a folder for everything that is pinned to the taskbar.
+    public static bool Pinned
+    {
+        get
+        {
+            try
+            {
+                foreach (string file in Directory.GetFiles(TaskbarFolder, "*.lnk"))
+                    if (string.Equals(Target(file), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            catch (Exception) { }   // no such folder
+            return false;
+        }
+    }
 
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
     class ShellLink { }
@@ -449,7 +707,7 @@ static class DesktopShortcut
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
     interface IShellLinkW
     {
-        void GetPath(); void GetIDList(); void SetIDList(); void GetDescription(); void SetDescription(); void GetWorkingDirectory();
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder file, int size, IntPtr data, uint how); void GetIDList(); void SetIDList(); void GetDescription(); void SetDescription(); void GetWorkingDirectory();
         void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string folder);
         void GetArguments(); void SetArguments(); void GetHotkey(); void SetHotkey(); void GetShowCmd(); void SetShowCmd();
         void GetIconLocation(); void SetIconLocation(); void SetRelativePath(); void Resolve();
@@ -458,51 +716,30 @@ static class DesktopShortcut
 }
 #endif
 
-class ToggleSwitch : CheckBox
-{
-    public ToggleSwitch() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        Graphics g = e.Graphics;
-        g.Clear(Parent.BackColor);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        int h = Height - 5, w = Width - 5;
-        using (var path = new GraphicsPath())
-        using (var fill = new SolidBrush(Checked ? Color.FromArgb(70, 150, 255) : Color.FromArgb(85, 90, 102)))
-        {
-            path.AddArc(2, 2, h, h, 90, 180);
-            path.AddArc(2 + w - h, 2, h, h, 270, 180);
-            path.CloseFigure();
-            g.FillPath(fill, path);
-            if (Focused && ShowFocusCues) g.DrawPath(Pens.White, path);
-        }
-        g.FillEllipse(Brushes.White, Checked ? w - h + 5 : 5, 5, h - 6, h - 6);
-    }
-}
-
 // Alert shown in the corner of the screen. Never takes keyboard focus away from a game.
-class Popup : Form
+class Popup : FloatingForm
 {
+    const int Edge = 12;   // room for the shadow
     static Popup current;
     static readonly Queue<Action> waiting = new Queue<Action>();   // alerts are shown one after another
 
-    protected override bool ShowWithoutActivation { get { return true; } }
-    protected override CreateParams CreateParams
+    public static void Show(string title, string text, Color accent, int seconds, float scale, string iconLine = null)
     {
-        get
-        {
-            CreateParams p = base.CreateParams;
-            p.ExStyle |= 0x08000000 | 0x80 | 0x8;   // no-activate, tool window, topmost
-            return p;
-        }
+        using (Bitmap b = Draw(title, text, accent, scale, iconLine)) Show(new Popup(title, b, Screen.PrimaryScreen.WorkingArea, seconds));
     }
 
-    public static void Show(string title, string text, Color accent, int seconds, float scale)
+    // Only tells which profile is on now. On the screen where the pointer is.
+    public static void ShowProfile(string name, Color accent, int seconds, float scale)
+    {
+        string title = "Profile: " + name;
+        using (Bitmap b = Draw(title, "", accent, scale, null)) Show(new Popup(title, b, Screen.FromPoint(MousePosition).WorkingArea, seconds));
+    }
+
+    static void Show(Popup next)
     {
         Popup old = current;
-        current = new Popup(title, text, accent, seconds, scale);
-        current.Show();
+        current = next;
+        current.Fade(true);
         if (old != null) old.Close();
     }
 
@@ -513,42 +750,67 @@ class Popup : Form
         else waiting.Enqueue(show);
     }
 
-    Popup(string title, string text, Color accent, int seconds, float scale)
-    {
-        FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual;
-        BackColor = Color.FromArgb(36, 39, 48);
-        DoubleBuffered = true;
-        Size = new Size((int)(360 * scale), (int)(96 * scale));
-        Rectangle area = Screen.PrimaryScreen.WorkingArea;
-        Location = new Point(area.Right - Width - 16, area.Bottom - Height - 16);
+    protected override void FadedOut() { Close(); }
 
-        var titleFont = new Font("Arial", 17, FontStyle.Bold, GraphicsUnit.Pixel);
-        var textFont = new Font("Arial", 14, GraphicsUnit.Pixel);
-        Paint += (s, e) =>
-        {
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-            e.Graphics.ScaleTransform(scale, scale);
-            using (var bar = new SolidBrush(accent)) e.Graphics.FillRectangle(bar, 0, 0, 6, 96);
-            e.Graphics.DrawString(title, titleFont, Brushes.White, 18, 14);
-            e.Graphics.DrawString(text, textFont, Brushes.Gainsboro, new RectangleF(18, 42, 334, 48));
-        };
+    Popup(string title, Bitmap picture, Rectangle area, int seconds)
+    {
+        Text = title;
+        SetPicture(picture);
+        place = new Point(area.Right - pictureSize.Width - 4, area.Bottom - pictureSize.Height - 4);
+
         var timer = new System.Windows.Forms.Timer { Interval = seconds * 1000 };
-        timer.Tick += delegate { Close(); };
+        timer.Tick += delegate { timer.Stop(); Fade(false); };
         timer.Start();
-        Click += delegate { Close(); };
+        Click += delegate { Fade(false); };
         FormClosed += delegate
         {
-            timer.Dispose(); titleFont.Dispose(); textFont.Dispose();
+            timer.Dispose();
             if (current != this) return;   // replaced by a newer one
             current = null;
             if (waiting.Count > 0) waiting.Dequeue()();
         };
     }
+
+    static Bitmap Draw(string title, string text, Color accent, float scale, string iconLine)
+    {
+        const int textWidth = 318;
+        int width = 360;   // smaller when there is only a title or an icon line
+        using (var titleFont = new Font("Arial", 17, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var textFont = new Font("Arial", 14, GraphicsUnit.Pixel))
+        {
+            float textHeight = 0;
+            using (var measure = new Bitmap(1, 1))
+            using (Graphics g = Graphics.FromImage(measure)) 
+            {
+                if (text != "") textHeight = g.MeasureString(text, textFont, textWidth).Height;
+                else width = (int)Math.Max(g.MeasureString(title, titleFont).Width, iconLine == null ? 0 : PadIcons.DrawLine(g, iconLine, textFont, Brushes.White, 0, 0)) + (iconLine == null ? 56 : 44);
+            }
+            bool only = text == "" && iconLine == null;   // just a title: in the middle of the card
+            int height = (title == "" ? 12 : 40) + (text == "" ? 0 : Math.Max(38, (int)textHeight + 20)) + (iconLine == null ? 0 : 32);
+            var b = new Bitmap((int)((width + 2 * Edge) * scale), (int)((height + 2 * Edge) * scale), System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            using (var bar = new SolidBrush(accent))
+            using (Theme.InCard(0, height))
+            using (Brush strong = Theme.Ink(() => Theme.Text))
+            using (Brush soft = Theme.Ink(() => Theme.Dim))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                g.ScaleTransform(scale, scale);
+                g.TranslateTransform(Edge, Edge);
+                Theme.Shadow(g, 0, 0, width, height, 24, 9);
+                Theme.DrawCard(g, 0, 0, width, height);
+                using (GraphicsPath p = PadIcons.Box(13, 12, 5, height - 24, 5, 5)) g.FillPath(bar, p);
+                g.DrawString(title, titleFont, strong, 28, only ? height / 2f - 9.3f : 15);   // 9.3 = from its top to the middle of the capitals
+                g.DrawString(text, textFont, soft, new RectangleF(29, 42, textWidth, textHeight + 4));
+                if (iconLine != null) using (Theme.At(height - 22)) PadIcons.DrawLine(g, iconLine, textFont, strong, 28, height - 22);
+            }
+            return b;
+        }
+    }
 }
 
-class MainForm : Form
+class MainForm : SoftForm
 {
     public static readonly int ShowMessage = Native.RegisterWindowMessageW(App.Id + ".Show");
 
@@ -558,36 +820,56 @@ class MainForm : Form
     // The code it controls: the "On/off shortcut" row below, WM_HOTKEY in WndProc, the "Shortcut" section and Settings.Hotkey.
     static readonly bool ShortcutEnabled = false;
 
-    const int EmptyHeight = 130, RowHeight = 236, HotkeyId = 1;
+    const int EmptyHeight = 130, Margin16 = 16, Gap = 12, RowPitch = 36, HotkeyId = 1, OverlayHotkeyId = 2;
 #if STORE
-    const int Rows = 5;
+    const int Rows = 7;
 #else
-    const int Rows = 6;   // one more for "Desktop shortcut"
-    readonly ToggleSwitch desktopSwitch;
+    const int Rows = 8;   // one more for the shortcuts
+    ShortcutButton desktopButton, startButton, pinButton;
+    System.Windows.Forms.Timer pinTimer;
 #endif
-    static readonly int SettingsHeight = 64 + 43 * (ShortcutEnabled ? Rows + 1 : Rows);
-    static readonly Color Blue = Color.FromArgb(70, 150, 255), Red = Color.FromArgb(235, 80, 80), Grey = Color.FromArgb(165, 170, 182);
+    static readonly int SettingsHeight = 104 + RowPitch * (ShortcutEnabled ? Rows + 1 : Rows);
+    static Color Blue { get { return Theme.Accent; } }
+    static Color Red { get { return Theme.Bad; } }
+    static Color Grey { get { return Theme.Dim; } }
 
     List<BatteryInfo> controllers;   // null until the first reading finishes
     readonly Dictionary<string, BatteryTracker> trackers = new Dictionary<string, BatteryTracker>();
     TesterForm tester;
+    MouseForm mouseWindow;
+    bool exiting;
+    ControlsOverlay overlay;
+    int overlaySize = Settings.OverlaySize;
+    Keys overlayHotkey = Settings.OverlayHotkey;
+    bool overlayHotkeyActive;
+    readonly MouseSpeed mouseSpeed = Settings.LoadMouseSpeed();   // shared with the mouse, so changes work at once
+    readonly ProfileList profiles = new ProfileList();
+    ProfileForm profileWindow;
+    KeyboardForm keyboard;
+    PadMouse mouse;   // exists while "Use controller as mouse" is on
     HelpForm help;
     Bubble bubble;
-    readonly HelpButton helpButton;
+    HelpButton helpButton;
+    CompactButton compactButton;
+    CustomizeForm customize;
+    CompactForm compact;         // exists in compact mode
+    readonly Look look = Settings.LoadLook();
     readonly LowBatteryAlerts alerts = new LowBatteryAlerts();
     readonly AutoResetEvent wake = new AutoResetEvent(false);
-    readonly float scale;
-    readonly Panel panel;
-    readonly ToggleSwitch monitorSwitch, startupSwitch, closeSwitch;
-    readonly SmoothList thresholdBox, colorBox;
+    float scale;
+    SoftPanel panel;
+    ToggleSwitch monitorSwitch, startupSwitch, traySwitch, closeSwitch, mouseSwitch;
+    SmoothList thresholdBox, colorBox;
 
     public static readonly Color DefaultTrayColor = Color.FromArgb(21, 115, 60);
-    static readonly string[] TrayColorNames = { "Dark green", "Teal", "Purple", "Pink", "Grey", "Black", "Custom..." };
-    static readonly Color[] TrayColors = { DefaultTrayColor, Color.FromArgb(15, 110, 115), Color.FromArgb(110, 60, 180), Color.FromArgb(185, 40, 115), Color.FromArgb(85, 90, 102), Color.FromArgb(20, 20, 24) };
+    static readonly string[] TrayColorNames = { "Dynamic", "Dark green", "Teal", "Purple", "Pink", "Grey", "Black", "Custom..." };
+    static readonly Color Dynamic = Color.FromArgb(0);   // stands for a colour that follows the percentage
+    static readonly Color[] TrayColors = { Dynamic, DefaultTrayColor, Color.FromArgb(15, 110, 115), Color.FromArgb(110, 60, 180), Color.FromArgb(185, 40, 115), Color.FromArgb(85, 90, 102), Color.FromArgb(20, 20, 24) };
     Color trayColor;
-    readonly Button hotkeyButton;
+    bool wasColorBlind;
+    Button hotkeyButton;
     readonly NotifyIcon tray;
-    readonly ToolStripMenuItem trayMonitor;
+    readonly ToolStripMenuItem trayMonitor, trayMouse, trayCompact;
     Icon currentIcon;
     Keys hotkey;
     bool hotkeyActive, capturing, startHidden;
@@ -596,20 +878,461 @@ class MainForm : Form
     public MainForm(bool startHidden)
     {
         this.startHidden = startHidden;
+        BigPointer.Reset();   // in case the app was stopped by force last time
+        Settings.LoadThemeColors();
+        Settings.LoadOutline("ButtonLine", global::Theme.ButtonLine);
+        Settings.LoadOutline("TextLine", global::Theme.TextLine);
+        Theme.Choice = Settings.Theme;
+        Theme.BaseAccent = Settings.Accent;
+        Theme.ColorBlind = wasColorBlind = Settings.ColorBlind;
+        ControlList.Grid = Settings.Grid;
         monitoring = Settings.Monitoring;
         hotkey = Settings.Hotkey;
-        using (Graphics g = CreateGraphics()) scale = g.DpiX / 96f;
+        using (Graphics g = CreateGraphics()) Theme.Dpi = g.DpiX / 96f;
         Text = App.Name;
         Icon = new Icon(typeof(MainForm).Assembly.GetManifestResourceStream("app.ico"));
-        BackColor = Color.FromArgb(24, 26, 32);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        SizeGripStyle = SizeGripStyle.Hide;
         DoubleBuffered = true;
         KeyPreview = true;
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Arial", 14 * scale, GraphicsUnit.Pixel);
+        BuildControls();
 
-        panel = new Panel { BackColor = Color.FromArgb(32, 35, 43), Size = new Size(S(360), S(SettingsHeight)) };
+        trayMonitor = new ToolStripMenuItem("Battery monitoring", null, delegate { monitorSwitch.Checked = !monitorSwitch.Checked; });
+        var menu = new SoftMenu { Font = new Font("Arial", 9) };
+        menu.Items.Add("Open", null, delegate { ShowWindow(); });
+        menu.Items.Add(trayMonitor);
+        trayMouse = new ToolStripMenuItem("Use controller as mouse", null, delegate { mouseSwitch.Checked = !mouseSwitch.Checked; });
+        menu.Items.Add(trayMouse);
+        trayCompact = new ToolStripMenuItem("Compact mode", null, delegate { SetCompact(compact == null); });
+        menu.Items.Add(trayCompact);
+        menu.Items.Add("Customize", null, delegate { ShowCustomize(); });
+        menu.Items.Add("Show controls on screen", null, delegate { ToggleOverlay(); });
+        menu.Items.Add("Mouse speed and controls", null, delegate { ShowMouseWindow(); });
+        traySteam = new ToolStripMenuItem("PS button opens Steam while mouse is off", null, delegate { Settings.PSOpensSteam = !Settings.PSOpensSteam; UpdateSteamButton(); });
+        menu.Items.Add(traySteam);
+        var trayBar = new ToolStripMenuItem("Media bar in multimedia mode") { Checked = Settings.MediaBar };
+        trayBar.Click += delegate { trayBar.Checked = Settings.MediaBar = !Settings.MediaBar; if (trayBar.Checked) ShowMediaBar(PadAction.None); else HideMediaBar(); };
+        menu.Items.Add(trayBar);
+        menu.Items.Add("Test controller", null, delegate { ShowTester(); });
+        menu.Items.Add("Help", null, delegate { if (compact == null) ShowWindow(); ShowHelp(); });
+        menu.Items.Add("Reset battery history", null, delegate { ResetHistory(); });
+        menu.Items.Add("Show a test alert", null, delegate { ShowLowAlert("DualSense", Threshold + "%", "This is a test."); });
+        menu.Items.Add(new ToolStripSeparator());
+        // Not Application.Exit: that fails when closing one window also closes another.
+        menu.Items.Add("Exit", null, delegate { exiting = true; Close(); });
+        tray = new NotifyIcon { ContextMenuStrip = menu };
+        ContextMenuStrip = menu;   // also on a right-click in the window, for when the tray icon is off
+        tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
+
+        UpdateSteamButton();
+        RefreshDisplay();
+        tray.Visible = traySwitch.Checked;
+        if (look.Compact) this.startHidden = true;   // the small window is shown instead
+        else if (this.startHidden && !traySwitch.Checked)
+        {
+            // Started with Windows, but without an icon to open it from: use the taskbar instead.
+            this.startHidden = false;
+            WindowState = FormWindowState.Minimized;
+        }
+        IntPtr handle = Handle;   // create it now: the shortcut and Poll need it even while hidden
+        overlayHotkeyActive = RegisterHotkey(OverlayHotkeyId, overlayHotkey);
+        if (ShortcutEnabled)
+        {
+            hotkeyActive = RegisterHotkey(HotkeyId, hotkey);
+            UpdateHotkeyText();
+        }
+        if (look.Compact) BeginInvoke((Action)delegate { SetCompact(true); });
+        new Thread(Poll) { IsBackground = true }.Start();
+    }
+
+    // ---- Size and layout ----
+    // The main part is on the left and the panes are next to it. All of it has one scale.
+
+    readonly List<Pane> panes = new List<Pane>();
+    bool filled;                 // the size of the window is given (the whole screen, or a half), so the content is fitted into it
+    bool placing, minimized, maximized, leaving;
+    Size natural;                // the size of the window when it follows its content
+    Point origin;                // where the content starts
+
+    int CardsHigh { get { return controllers == null || controllers.Count == 0 ? EmptyHeight + Gap : (CardHeight + Gap) * controllers.Count; } }
+    int PanelHigh { get { return SettingsHeight + (App.SupportUrl == "" ? 0 : 26); } }
+
+    Size Units(IEnumerable<PaneKind> kinds)
+    {
+        int wide = 360 + 2 * Margin16, high = 2 * Margin16 + CardsHigh + PanelHigh;
+        foreach (PaneKind k in kinds) { wide += Pane.Wide(k); high = Math.Max(high, Pane.High(k)); }
+        return new Size(wide, high);
+    }
+
+    Size Units() { return Units(panes.ConvertAll(p => p.Kind)); }
+
+    float LargestScale(Size units)
+    {
+        if (filled) return Math.Min(ClientSize.Width / (float)units.Width, ClientSize.Height / (float)units.Height);
+        Rectangle area = (IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen).WorkingArea;
+        return Math.Min((area.Height - 40 * Theme.Dpi) / units.Height, (area.Width - 16 * Theme.Dpi) / units.Width);
+    }
+
+    // The chosen size, or less if the window would not fit on the screen.
+    float FittingScale()
+    {
+        Size units = Units();
+        if (filled) return Math.Min(LargestScale(units), Theme.Dpi * look.Size / 100);   // "App size" works there too
+        units.Height = Math.Max(units.Height, 3 * Margin16 - 4 + FullCard + PanelHigh);   // so it does not change when a controller connects
+        return Math.Min(Theme.Dpi * look.Size / 100, LargestScale(units));
+    }
+
+    // For the separate windows and pop-ups, which do not grow with the main window.
+    float WindowScale
+    {
+        get
+        {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            return Math.Min(Theme.Dpi * look.Size / 100, Math.Min((area.Height - 40 * Theme.Dpi) / (3 * Margin16 - 4 + FullCard + PanelHigh), area.Width / 920f));
+        }
+    }
+
+    // Puts everything in its place. Rebuilds it first when the scale has changed.
+    void Arrange()
+    {
+        if (preview != null || placing || minimized) return;   // not while the user is dragging the edge
+        placing = true;
+        Point before = origin;
+        bool rebuilt = Math.Abs(FittingScale() / scale - 1) > 0.002;
+        if (rebuilt) Rebuild();
+        Size units = Units(), content = new Size(S(units.Width), S(units.Height));
+        if (!filled && (ClientSize != content || natural != content))
+        {
+            ClientSize = natural = content;
+            if (Visible) KeepOnScreen();
+        }
+        origin = filled && panes.Count == 0 ? new Point(Math.Max(0, (ClientSize.Width - content.Width) / 2), 0) : Point.Empty;
+        // Shorter parts are spread out, so nothing stays empty below them or next to them.
+        int high = filled ? ClientSize.Height : content.Height, top = S(Margin16 + CardsHigh);
+        Spread.Card(panel, new Rectangle(origin.X + S(Margin16), top, S(360), Math.Max(Spread.Natural(panel).Height, high - top - S(Margin16))), 0);
+        helpButton.Location = new Point(origin.X + S(Margin16 + 324), origin.Y + S(Margin16 + 11));
+        compactButton.Location = new Point(origin.X + S(Margin16 + 219), origin.Y + S(Margin16 + 9));
+        int x = 360 + 2 * Margin16;
+        int left = S(x), spare = Math.Max(0, ClientSize.Width - content.Width), wide = units.Width - x;
+        for (int i = 0; i < panes.Count; i++)
+        {
+            int width = S(Pane.Wide(panes[i].Kind)) + spare * Pane.Wide(panes[i].Kind) / wide;
+            if (i == panes.Count - 1) width = ClientSize.Width - left;
+            float test = Pane.TesterScale(new Size(width, high), scale);
+            if (panes[i].Kind == PaneKind.Tester && Math.Abs(panes[i].ContentScale / test - 1) > 0.01f) Replace(i, test);
+            panes[i].Place(new Rectangle(left, 0, width, high));
+            left += width;
+        }
+        placing = false;
+        if (bubble != null && (rebuilt || origin != before)) { bubble.Dispose(); ShowBubble(); }
+        Invalidate();
+    }
+
+    readonly List<PaneKind> waiting = new List<PaneKind>();   // made room for another pane
+
+    // Whether these panes fit without making the text smaller than the chosen size. One alone may go down to 100%.
+    bool Readable(params PaneKind[] kinds)
+    {
+        float least = Theme.Dpi * (kinds.Length > 1 ? look.Size : Math.Min(100, look.Size)) / 100;
+        least = Math.Min(least, LargestScale(Units(new PaneKind[0])));   // a size that is too tall even without panes
+        return LargestScale(Units(kinds)) >= least * 0.98f;
+    }
+
+    void ReturnWaiting()
+    {
+        while (waiting.Count > 0 && Visible && !minimized)
+        {
+            PaneKind kind = waiting[waiting.Count - 1];
+            List<PaneKind> kinds = panes.ConvertAll(p => p.Kind);
+            kinds.Add(kind);
+            if (Find(kind) == null && !Readable(kinds.ToArray())) return;
+            waiting.RemoveAt(waiting.Count - 1);
+            if (Find(kind) != null) continue;
+            panes.Insert(0, NewPane(kind));
+            Arrange();
+        }
+    }
+
+    readonly List<PaneKind> added = new List<PaneKind>();   // opened by filling the screen, not by the user
+
+    bool arranged;   // the panes are still the ones chosen here for the whole screen
+
+    static readonly PaneKind[][] sets =
+    {
+        new[] { PaneKind.Customize, PaneKind.Mouse, PaneKind.Help }, new[] { PaneKind.Customize, PaneKind.Mouse }, new[] { PaneKind.Customize, PaneKind.Help }, new[] { PaneKind.Mouse }, new[] { PaneKind.Customize }
+    };
+
+    // The whole screen has room for the settings, so they are opened next to the battery: as many as fit at the chosen size.
+    void FillScreen()
+    {
+        if (!look.Panes || !maximized || panes.Count > 0) return;
+        ShowSet(Array.Find(sets, s => Readable(s)));
+    }
+
+    void ShowSet(PaneKind[] set)
+    {
+        if (set == null) return;
+        foreach (Pane p in panes.ToArray())
+            if (Array.IndexOf(set, p.Kind) < 0) Discard(p);
+        foreach (PaneKind kind in set)
+        {
+            if (FindPane(kind) != null) continue;
+            if (Find(kind) != null) Find(kind).Close();   // it was a separate window
+            panes.Add(NewPane(kind));
+            if (!added.Contains(kind)) added.Add(kind);
+        }
+        panes.Sort((a, c) => Array.IndexOf(set, a.Kind) - Array.IndexOf(set, c.Kind));
+        arranged = true;
+        Arrange();
+    }
+
+    // Without the things that happen when the user closes one.
+    void Discard(Pane p)
+    {
+        panes.Remove(p);
+        p.Content.Close();
+        p.Dispose();
+    }
+
+    // After a new size was chosen: as many panes as fit at that size. The one with the list of sizes always stays.
+    void FitPanes()
+    {
+        if (arranged && maximized) { ShowSet(Array.Find(sets, s => s[0] == PaneKind.Customize && (s.Length == 1 || Readable(s)))); return; }
+        while (panes.Count > 1 && !Readable(panes.ConvertAll(p => p.Kind).ToArray()))
+        {
+            Pane p = panes.Find(x => x.Kind != PaneKind.Customize);
+            if (p.Kind != PaneKind.Tester) waiting.Add(p.Kind);
+            Discard(p);
+        }
+        ReturnWaiting();
+    }
+
+    void RemoveAdded()
+    {
+        foreach (PaneKind kind in added)
+        {
+            Pane p = FindPane(kind);
+            if (p != null) Discard(p);
+        }
+        added.Clear();
+        waiting.Clear();
+        arranged = false;
+    }
+
+    void Rebuild()
+    {
+        BuildControls();
+        for (int i = 0; i < panes.Count; i++) Replace(i, scale);
+    }
+
+    void Replace(int i, float contentScale)
+    {
+        Pane old = panes[i];
+        panes[i] = null;       // so closing it is not taken for the user's wish
+        old.Content.Close();
+        old.Dispose();
+        panes[i] = NewPane(old.Kind, contentScale);
+    }
+
+    void KeepOnScreen()
+    {
+        Rectangle area = Screen.FromControl(this).WorkingArea;
+        Location = new Point(Math.Max(area.Left - 7, Math.Min(Left, area.Right + 7 - Width)), Math.Max(area.Top, Math.Min(Top, area.Bottom + 7 - Height)));
+    }
+
+    // ---- Settings, help and test: as panes or as separate windows ----
+
+    Form Find(PaneKind kind)
+    {
+        Form f = kind == PaneKind.Mouse ? mouseWindow : kind == PaneKind.Customize ? customize : kind == PaneKind.Help ? help : kind == PaneKind.Profiles ? profileWindow : (Form)tester;
+        return f == null || f.IsDisposed ? null : f;
+    }
+
+    Pane FindPane(PaneKind kind) { return panes.Find(p => p != null && p.Kind == kind); }
+
+    Form Create(PaneKind kind, float scale)
+    {
+        if (kind == PaneKind.Mouse)
+            {
+                mouseWindow = new MouseForm(scale, Icon, profiles, ProfileChanged, EditProfiles, mouseSpeed, delegate { Settings.SaveMouseSpeed(mouseSpeed); ShowPointer(); }, overlaySize, SetOverlaySize,
+                ToggleOverlay, () => HotkeyName(overlayHotkey) + (overlayHotkeyActive ? "" : " (in use)"), SetOverlayHotkey) { SwitchSound = SwitchKeyboardSound };
+                return mouseWindow;
+            }
+        if (kind == PaneKind.Customize)
+            return customize = new CustomizeForm(scale, Icon, look, delegate { Settings.SaveLook(look); RefreshDisplay(); },
+                delegate { Settings.SaveLook(look); BeginInvoke((Action)ChooseSize); }, SetCompact, delegate { Settings.SaveLook(look); BeginInvoke((Action)MovePanes); });
+        if (kind == PaneKind.Help) return help = new HelpForm(scale, Icon);
+        if (kind == PaneKind.Profiles) return profileWindow = new ProfileForm(scale, Icon, profiles, ProfileChanged);
+        tester = new TesterForm(scale, Icon);
+        tester.FormClosed += delegate { if (mouse != null) mouse.Suspended = false; tester = null; UpdateSteamButton(); };
+        if (keyboard != null) keyboard.CloseKeyboard();
+        if (mouse != null) mouse.Suspended = true;   // buttons should only be tested, not click things
+        UpdateSteamButton();
+        return tester;
+    }
+
+    Pane NewPane(PaneKind kind) { return NewPane(kind, scale); }
+
+    Pane NewPane(PaneKind kind, float contentScale)
+    {
+        Form content = Create(kind, contentScale);
+        var pane = new Pane(kind, content, scale, contentScale, () => BeginInvoke((Action)delegate { PopOut(kind); }));
+        content.FormClosed += delegate { if (!leaving && panes.Contains(pane)) BeginInvoke((Action)delegate { arranged = false; RemovePane(pane); ReturnWaiting(); }); };
+        Controls.Add(pane);
+        return pane;
+    }
+
+    void RemovePane(Pane pane)
+    {
+        if (!panes.Remove(pane)) return;
+        if (!pane.Content.IsDisposed) pane.Content.Close();
+        pane.Dispose();
+        Arrange();
+    }
+
+    void CloseTesterPane()
+    {
+        Pane p = FindPane(PaneKind.Tester);   // it would keep the controller's mouse off while it cannot be seen
+        if (p != null) p.Content.Close();
+    }
+
+    void PopOut(PaneKind kind)
+    {
+        Pane p = FindPane(kind);
+        if (p != null) RemovePane(p);
+        Open(kind, true);
+    }
+
+    void Open(PaneKind kind, bool separate = false)
+    {
+        Form f = Find(kind);
+        if (f != null)
+        {
+            if (FindPane(kind) != null) { ShowWindow(); f.Select(); return; }
+            f.Show();
+            f.WindowState = FormWindowState.Normal;
+            f.Activate();
+        }
+        else if (separate || !look.Panes || !Visible || minimized || !Readable(kind))   // or too little room
+        {
+            f = Create(kind, WindowScale);
+            if (kind == PaneKind.Help && Visible) f.Show(this); else f.Show();
+            f.Activate();
+        }
+        else
+        {
+            // The text does not get smaller: the pane that was opened first makes room, and comes back when this one is closed.
+            waiting.Remove(kind);
+            added.Remove(kind);
+            arranged = false;
+            while (panes.Count > 0)
+            {
+                List<PaneKind> kinds = panes.ConvertAll(p => p.Kind);
+                kinds.Add(kind);
+                if (Readable(kinds.ToArray()) && !(filled && kinds.Contains(PaneKind.Tester))) break;   // the test fills the screen on its own
+                Pane first = panes[0];
+                if (first.Kind != PaneKind.Tester) waiting.Add(first.Kind);
+                panes.RemoveAt(0);
+                first.Content.Close();
+                first.Dispose();
+            }
+            panes.Add(NewPane(kind));
+            Arrange();
+            FindPane(kind).Content.Select();
+        }
+    }
+
+    // After "Everything in one window" was switched.
+    void MovePanes()
+    {
+        waiting.Clear();
+        var open = new List<PaneKind>();
+        foreach (PaneKind kind in new[] { PaneKind.Mouse, PaneKind.Profiles, PaneKind.Help, PaneKind.Tester, PaneKind.Customize })
+            if (Find(kind) != null) open.Add(kind);
+        foreach (PaneKind kind in open)
+        {
+            Pane p = FindPane(kind);
+            if (p != null) RemovePane(p); else Find(kind).Close();
+        }
+        foreach (PaneKind kind in open) Open(kind);
+    }
+
+    // A size chosen from the list. The window keeps filling the screen if it did.
+    void ChooseSize()
+    {
+        FitPanes();
+        ChangeSize();
+    }
+
+    // ---- Resizing with the mouse ----
+    // The window keeps its shape. While dragging, a picture of it is stretched. The real controls are rebuilt at the end.
+
+    SizePreview preview;
+    float previewScale, unitsWide, unitsHigh;
+
+    void StepResize(ref Message m)
+    {
+        if (preview == null)
+        {
+            CancelCapture();
+            unitsWide = Units().Width;
+            unitsHigh = Units().Height;
+            preview = new SizePreview(TakePicture()) { Dock = DockStyle.Fill };
+            Controls.Add(preview);
+            preview.BringToFront();
+            filled = maximized = false;
+        }
+        var r = (Native.Box)System.Runtime.InteropServices.Marshal.PtrToStructure(m.LParam, typeof(Native.Box));
+        int edge = m.WParam.ToInt32(), frameX = Width - ClientSize.Width, frameY = Height - ClientSize.Height;   // 1 left, 2 right, 3 top, 6 bottom, others are corners
+        bool left = edge == 1 || edge == 4 || edge == 7, top = edge == 3 || edge == 4 || edge == 5;
+        float byWidth = (r.Right - r.Left - frameX) / unitsWide, byHeight = (r.Bottom - r.Top - frameY) / unitsHigh;
+        float wanted = edge <= 2 ? byWidth : edge == 3 || edge == 6 ? byHeight : Math.Max(byWidth, byHeight);
+        previewScale = Math.Max(Theme.Dpi * Look.Smallest / 100, Math.Min(LargestScale(Units()), wanted));
+        int width = (int)(unitsWide * previewScale) + frameX, height = (int)(unitsHigh * previewScale) + frameY;
+        if (left) r.Left = r.Right - width; else r.Right = r.Left + width;
+        if (top) r.Top = r.Bottom - height; else r.Bottom = r.Top + height;
+        System.Runtime.InteropServices.Marshal.StructureToPtr(r, m.LParam, false);
+        m.Result = new IntPtr(1);
+    }
+
+    void EndResize()
+    {
+        look.Size = Math.Max(Look.Smallest, Math.Min(Look.Largest, (int)Math.Round(previewScale / Theme.Dpi * 100)));
+        Settings.SaveLook(look);
+        SizePreview old = preview;
+        preview = null;
+        ChangeSize();
+        old.Dispose();
+        Activate();   // the other windows were opened again in front of it
+    }
+
+    // Of the content, without the empty space around it.
+    Bitmap TakePicture()
+    {
+        using (var all = new Bitmap(ClientSize.Width, ClientSize.Height))
+        {
+            using (Graphics g = Graphics.FromImage(all))
+            {
+                IntPtr dc = g.GetHdc();
+                Native.PrintWindow(Handle, dc, 3);   // only the inside, exactly as it is on the screen
+                g.ReleaseHdc(dc);
+            }
+            var part = new Rectangle(origin.X, origin.Y, S(Units().Width), S(Units().Height));
+            part.Intersect(new Rectangle(Point.Empty, all.Size));
+            return all.Clone(part, all.PixelFormat);
+        }
+    }
+
+    // Also called again after the size was changed.
+    void BuildControls()
+    {
+        ControlList.Map = profiles.Current;
+        scale = FittingScale();
+        Font = new Font("Arial", 14 * scale, GraphicsUnit.Pixel);
+        if (panel != null) { panel.Dispose(); helpButton.Dispose(); compactButton.Dispose(); }
+
+        panel = new SoftPanel(scale) { Size = new Size(S(360), S(SettingsHeight)) };
         Controls.Add(panel);
 
         monitorSwitch = new ToggleSwitch { Checked = monitoring, AccessibleName = "Battery monitoring" };
@@ -636,38 +1359,73 @@ class MainForm : Form
 
         closeSwitch = new ToggleSwitch { Checked = Settings.CloseToTray, AccessibleName = "Minimize to system tray" };
         closeSwitch.CheckedChanged += delegate { Settings.CloseToTray = closeSwitch.Checked; };
-        AddRow(2, "Minimize to system tray", closeSwitch, 50, 28);
+        AddRow(3, "Minimize to system tray", closeSwitch, 50, 28);
+
+        traySwitch = new ToggleSwitch { Checked = Settings.TrayIcon, AccessibleName = "Show tray icon" };
+        traySwitch.CheckedChanged += delegate
+        {
+            Settings.TrayIcon = tray.Visible = traySwitch.Checked;
+            closeSwitch.Enabled = traySwitch.Checked;   // without the icon there is nothing to minimize to
+        };
+        closeSwitch.Enabled = traySwitch.Checked;
+        AddRow(2, "Show tray icon", traySwitch, 50, 28);
 
         // The controller only reports these steps, so other values would behave the same as one of them.
-        thresholdBox = new SmoothList(S(20)) { AccessibleName = "Low battery alert level" };
+        thresholdBox = new SmoothList { AccessibleName = "Low battery alert level" };
         foreach (int t in new[] { 10, 20, 30, 40 }) thresholdBox.Items.Add(t + "%");
         thresholdBox.SelectedItem = Settings.Threshold + "%";
         if (thresholdBox.SelectedIndex < 0) thresholdBox.SelectedItem = "10%";
         thresholdBox.SelectedIndexChanged += delegate { Settings.Threshold = Threshold; alerts.Reset(); wake.Set(); };
-        AddRow(3, "Low battery alert at", thresholdBox, 70, 28);
+        AddRow(4, "Low battery alert at", thresholdBox, 70, 28);
 
         trayColor = Settings.TrayColor;
-        colorBox = new SmoothList(S(20)) { AccessibleName = "Tray icon colour" };
-        colorBox.ItemColor = i => i < TrayColors.Length ? TrayColors[i] : trayColor;
+        colorBox = new SmoothList { AccessibleName = "Tray icon colour" };
+        colorBox.PaletteItem = 0;
+        colorBox.ItemColor = i => i == 0 || i >= TrayColors.Length && trayColor.A == 0 ? LevelSteps(TrayPercent) : i < TrayColors.Length ? TrayColors[i] : trayColor;
         colorBox.Items.AddRange(TrayColorNames);
         SelectTrayColor();
         colorBox.SelectionChangeCommitted += delegate { ChangeTrayColor(); };
-        AddRow(4, "Tray icon colour", colorBox, 130, 28);
+        colorBox.Bounds = new Rectangle(traySwitch.Left - S(140), traySwitch.Top, S(130), S(28));
+        panel.Controls.Add(colorBox);
+        colorBox.BringToFront();
+
+        var customizeButton = new PaletteButton { Text = "Customize", AccessibleName = "Customize the look and size" };
+        customizeButton.Click += delegate { ShowCustomize(); };
+        AddRow(5, "Look and size", customizeButton, 126, 34);
+
+        // Always off when the app starts, so the controller never moves the pointer unexpectedly.
+        mouseSwitch = new ToggleSwitch { Checked = mouse != null, AccessibleName = "Use controller as mouse" };
+        mouseSwitch.CheckedChanged += delegate { SetMouse(mouseSwitch.Checked); };
+        AddRow(6, "Use controller as mouse", mouseSwitch, 50, 28);
+        var mouseButton = new SmoothButton { Text = "Settings", AccessibleName = "Mouse speed and controls" };
+        mouseButton.Bounds = new Rectangle(mouseSwitch.Left - S(84), mouseSwitch.Top, S(74), S(28));
+        mouseButton.Click += delegate { ShowMouseWindow(); };
+        panel.Controls.Add(mouseButton);
+        mouseButton.BringToFront();
 
 #if !STORE
-        desktopSwitch = new ToggleSwitch { Checked = DesktopShortcut.Exists, AccessibleName = "Desktop shortcut" };
-        if (desktopSwitch.Checked) SetDesktopShortcut(true);   // refresh the path in case the exe was moved
-        desktopSwitch.CheckedChanged += delegate { SetDesktopShortcut(desktopSwitch.Checked); };
-        AddRow(5, "Desktop shortcut", desktopSwitch, 50, 28);
+        int shortcutsTop = S(28 + 7 * RowPitch - 14);
+        desktopButton = new ShortcutButton { Text = "Desktop icon", Bounds = new Rectangle(S(16), shortcutsTop, S(110), S(28)) };
+        desktopButton.Click += delegate { SwitchShortcut(Shortcuts.Desktop, "the desktop"); };
+        startButton = new ShortcutButton { Text = "Start Menu", Bounds = new Rectangle(S(131), shortcutsTop, S(104), S(28)) };
+        startButton.Click += delegate { SwitchShortcut(Shortcuts.Start, "the Start menu"); };
+        pinButton = new ShortcutButton { Text = "Pin to Taskbar", Bounds = new Rectangle(S(240), shortcutsTop, S(104), S(28)) };
+        pinButton.Click += delegate { ShowPinning(); };
+        panel.Controls.Add(desktopButton);
+        panel.Controls.Add(startButton);
+        panel.Controls.Add(pinButton);
+        ShowShortcuts();
 #endif
 
-        hotkeyButton = new SmoothButton { FlatStyle = FlatStyle.Flat, ForeColor = Color.White };
-        hotkeyButton.FlatAppearance.BorderColor = Color.FromArgb(85, 90, 102);
+        hotkeyButton = new SmoothButton();
         hotkeyButton.Click += delegate { StartCapture(); };
         if (ShortcutEnabled) AddRow(Rows, "On/off shortcut", hotkeyButton, 180, 32);
 
-        var testButton = new SmoothButton { Text = "Test controller", FlatStyle = FlatStyle.Flat, ForeColor = Color.White, BackColor = Color.FromArgb(45, 95, 165) };
-        testButton.FlatAppearance.BorderSize = 0;
+        var hint = new SticksHint(scale) { Bounds = new Rectangle(S(16), S(SettingsHeight - 92), S(328), S(36)) };
+        hint.Click += delegate { ToggleOverlay(); };
+        panel.Controls.Add(hint);
+
+        var testButton = new SmoothButton { Text = "Test controller", Primary = true };
         testButton.Bounds = new Rectangle(S(16), S(SettingsHeight - 50), S(328), S(36));
         testButton.Click += delegate { ShowTester(); };
         panel.Controls.Add(testButton);
@@ -677,7 +1435,6 @@ class MainForm : Form
             var support = new SmoothLink
             {
                 Text = "Support me on Ko-fi", TextAlign = ContentAlignment.MiddleCenter, LinkBehavior = LinkBehavior.HoverUnderline,
-                LinkColor = Color.FromArgb(255, 145, 140), ActiveLinkColor = Color.White,
                 Bounds = new Rectangle(S(80), S(SettingsHeight - 8), S(200), S(24))
             };
             support.LinkClicked += delegate { OpenSupportPage(); };
@@ -685,32 +1442,24 @@ class MainForm : Form
             panel.Controls.Add(support);
         }
 
-        helpButton = new HelpButton { Bounds = new Rectangle(S(326), S(8), S(24), S(24)) };
+        // Taken from the program itself, so it is always the real version.
+        var versionFont = new Font("Arial", 12 * scale, GraphicsUnit.Pixel);
+        var version = new SmoothLabel
+        {
+            Text = "v" + typeof(MainForm).Assembly.GetName().Version.ToString(3), Font = versionFont, Ink = () => Theme.Dim,
+            TextAlign = ContentAlignment.MiddleLeft, Bounds = new Rectangle(S(14), panel.Height - S(32), S(62), S(22))
+        };
+        version.Disposed += delegate { versionFont.Dispose(); };
+        panel.Controls.Add(version);
+
+        var batteryCard = new CardSpot(Area.Top, () => new Rectangle(origin.X + S(Margin16), origin.Y + S(Margin16), S(360), S(controllers == null || controllers.Count == 0 ? EmptyHeight : CardHeight)));
+        helpButton = new HelpButton { Tag = batteryCard, Bounds = new Rectangle(S(Margin16 + 324), S(Margin16 + 11), S(24), S(24)) };
         helpButton.Click += delegate { ShowHelp(); };
         Controls.Add(helpButton);
-
-        trayMonitor = new ToolStripMenuItem("Battery monitoring", null, delegate { monitorSwitch.Checked = !monitorSwitch.Checked; });
-        var menu = new ContextMenuStrip { Renderer = new SmoothMenuRenderer(), Font = new Font("Arial", 9) };
-        menu.Items.Add("Open", null, delegate { ShowWindow(); });
-        menu.Items.Add(trayMonitor);
-        menu.Items.Add("Test controller", null, delegate { ShowTester(); });
-        menu.Items.Add("Help", null, delegate { ShowWindow(); ShowHelp(); });
-        menu.Items.Add("Reset battery history", null, delegate { ResetHistory(); });
-        menu.Items.Add("Show a test alert", null, delegate { ShowLowAlert("DualSense", Threshold + "%", "This is a test."); });
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit", null, delegate { Application.Exit(); });
-        tray = new NotifyIcon { ContextMenuStrip = menu };
-        tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
-
-        RefreshDisplay();
-        tray.Visible = true;
-        IntPtr handle = Handle;   // create it now: the shortcut and Poll need it even while hidden
-        if (ShortcutEnabled)
-        {
-            hotkeyActive = RegisterHotkey(hotkey);
-            UpdateHotkeyText();
-        }
-        new Thread(Poll) { IsBackground = true }.Start();
+        compactButton = new CompactButton { Tag = batteryCard, Bounds = new Rectangle(S(Margin16 + 219), S(Margin16 + 9), S(97), S(28)) };
+        compactButton.Click += delegate { SetCompact(true); };
+        Controls.Add(compactButton);
+        if (ShortcutEnabled) UpdateHotkeyText();
     }
 
     int S(int value) { return (int)(value * scale); }
@@ -718,28 +1467,52 @@ class MainForm : Form
 
     void AddRow(int row, string text, Control control, int width, int height)
     {
-        int centre = 28 + row * 43;
-        panel.Controls.Add(new SmoothLabel
-        {
-            Text = text, ForeColor = Color.Gainsboro, TextAlign = ContentAlignment.MiddleLeft,
-            Bounds = new Rectangle(S(16), S(centre - 14), S(322 - width), S(28))
-        });
-        control.Size = new Size(S(width), S(height));
-        control.Location = new Point(S(344) - control.Width, S(centre) - control.Height / 2);
-        panel.Controls.Add(control);
+        panel.AddRow(text, control, 28 + row * RowPitch, width, height);
     }
 
 #if !STORE
-    void SetDesktopShortcut(bool on)
+    void ShowShortcuts()
     {
-        if (!on && !DesktopShortcut.Exists) return;
-        try { if (on) DesktopShortcut.Create(); else DesktopShortcut.Delete(); }
-        catch (Exception ex)
+        Shortcuts.TakeNewName(Shortcuts.Desktop);
+        Shortcuts.TakeNewName(Shortcuts.Start);
+        Shortcuts.Refresh(Shortcuts.Desktop);
+        Shortcuts.Refresh(Shortcuts.Start);
+        desktopButton.On = File.Exists(Shortcuts.Desktop);
+        startButton.On = File.Exists(Shortcuts.Start);
+        pinButton.On = Shortcuts.Pinned;
+    }
+
+    void SwitchShortcut(string file, string place)
+    {
+        try
         {
-            if (!Visible) return;   // only refreshing at startup
-            MessageBox.Show("Could not change the desktop shortcut.\n" + ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
-            desktopSwitch.Checked = DesktopShortcut.Exists;
+            bool there = File.Exists(file);
+            if (there) File.Delete(file); else Shortcuts.Create(file);
+            Popup.Show(there ? "Removed from " + place : "Added to " + place, "", Blue, 3, WindowScale);
         }
+        catch (Exception ex) { MessageBox.Show("Could not change the shortcut.\n" + ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Information); }
+        ShowShortcuts();
+    }
+
+    // Windows lets only the user pin something, so this shows how and waits until it is done.
+    void ShowPinning()
+    {
+        bool pinned = Shortcuts.Pinned;
+        Popup.Show(pinned ? "Already on the taskbar" : "One click left", "Right-click the " + App.Name + " icon on the taskbar and choose \"" + (pinned ? "Unpin from taskbar" : "Pin to taskbar") + "\"."
+            + (pinned ? "" : " Windows does not let apps do this themselves."), Blue, 12, WindowScale);
+        if (pinTimer != null) pinTimer.Dispose();
+        int left = 90;
+        var timer = pinTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        timer.Tick += delegate
+        {
+            bool now = Shortcuts.Pinned;
+            if (now == pinned && --left > 0) return;
+            timer.Dispose();
+            if (now == pinned) return;
+            ShowShortcuts();
+            Popup.Show(now ? "Pinned to the taskbar" : "Removed from the taskbar", "", Blue, 3, WindowScale);
+        };
+        timer.Start();
     }
 #endif
 
@@ -754,26 +1527,116 @@ class MainForm : Form
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        windowVisible = Visible;
-        if (!Visible) return;
+        windowVisible = Visible || compact != null;
+        if (!Visible) { CloseTesterPane(); return; }
         wake.Set();
 #if !STORE
-        desktopSwitch.Checked = DesktopShortcut.Exists;   // it may have been deleted from the desktop
+        ShowShortcuts();   // one may have been deleted
 #endif
         if (!Settings.HelpSeen && bubble == null) ShowBubble();
     }
 
+    // True when closing or minimizing should leave only the tray icon.
+    bool ToTray { get { return closeSwitch != null && tray != null && closeSwitch.Checked && traySwitch.Checked; } }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (panel == null || placing || preview != null) return;
+        bool wasMinimized = minimized, wasMaximized = maximized;
+        minimized = WindowState == FormWindowState.Minimized;
+        if (minimized)
+        {
+            CloseTesterPane();
+            if (!ToTray) return;
+            CancelCapture();
+            Hide();
+            return;
+        }
+        maximized = WindowState == FormWindowState.Maximized;
+        if (maximized)
+        {
+            filled = true;
+            if (!wasMaximized) BeginInvoke((Action)FillScreen);
+        }
+        else if (wasMaximized)
+        {
+            // Windows gives it its old size again after this, and the panes may have changed in the meantime.
+            BeginInvoke((Action)delegate { if (!maximized) { filled = false; RemoveAdded(); } Arrange(); });
+            return;
+        }
+        // Any other size was given by Windows, for example half of the screen.
+        else if (!wasMinimized) filled = Math.Abs(ClientSize.Width - natural.Width) > 2 || Math.Abs(ClientSize.Height - natural.Height) > 2;
+        Arrange();
+    }
+
+    void SetCompact(bool on)
+    {
+        if (on == (compact != null)) return;
+        look.Compact = on;
+        Settings.SaveLook(look);
+        if (on)
+        {
+            CancelCapture();
+            compact = new CompactForm(look, Icon, tray.ContextMenuStrip, ShowWindow);
+            compact.Display(Batteries());
+            compact.Start();
+            Hide();
+        }
+        else
+        {
+            compact.FadeAway();
+            compact = null;
+            ShowWindow();
+        }
+        windowVisible = Visible || compact != null;
+        wake.Set();
+        trayCompact.Checked = on;
+        if (customize != null && !customize.IsDisposed) customize.ShowCompact(on);
+    }
+
+    // What the small window shows: one row per controller.
+    List<BatteryPicture> Batteries()
+    {
+        var rows = new List<BatteryPicture>();
+        if (controllers != null)
+            foreach (BatteryInfo c in controllers)
+                rows.Add(new BatteryPicture { Text = c.Percent < 0 ? "?" : c.PercentText, Percent = c.Percent, Color = TopLevelColor(c), Charging = c.Charging });
+        if (rows.Count == 0) rows.Add(new BatteryPicture { Text = monitoring ? "\u2013" : "Off", Percent = -1 });
+        return rows;
+    }
+
+    void ShowCustomize() { Open(PaneKind.Customize); }
+
+    void ChangeSize()
+    {
+        Arrange();
+        // The separate windows are drawn for one size, so they are opened again.
+        foreach (PaneKind kind in new[] { PaneKind.Mouse, PaneKind.Profiles, PaneKind.Help, PaneKind.Customize })
+        {
+            Form f = Find(kind);
+            if (f == null || FindPane(kind) != null) continue;
+            Point at = f.Location;
+            f.Close();
+            Open(kind, true);
+            f = Find(kind);
+            Rectangle area = Screen.FromPoint(at).WorkingArea;
+            f.Location = new Point(Math.Max(area.Left, Math.Min(at.X, area.Right - f.Width)), Math.Max(area.Top, Math.Min(at.Y, area.Bottom - f.Height)));
+        }
+    }
+
     void ShowWindow()
     {
+        if (compact != null) { SetCompact(false); return; }   // comes back here
         Show();
-        WindowState = FormWindowState.Normal;
+        if (WindowState == FormWindowState.Minimized) Native.ShowWindow(Handle, 9);   // back to what it was: normal or the whole screen
         Activate();
     }
 
     // Shown each time the window opens until it is clicked or the help has been opened once.
     void ShowBubble()
     {
-        bubble = new Bubble(helpButton, "Click the ? to learn how the app works, such as why the percentage is approximate.", scale);
+        bubble = new Bubble(helpButton, "Click the ? to learn how the app works, such as why the percentage is approximate.", scale) { Tag = helpButton.Tag };
         bubble.Click += delegate { CloseBubble(); };
         Controls.Add(bubble);
         bubble.BringToFront();
@@ -790,20 +1653,210 @@ class MainForm : Form
     void ShowHelp()
     {
         CloseBubble();
-        if (help == null || help.IsDisposed)
-        {
-            help = new HelpForm(scale, Icon);
-            help.Show(this);
-        }
-        help.Activate();
+        Open(PaneKind.Help);
     }
 
-    void ShowTester()
+    void ShowTester() { Open(PaneKind.Tester); }
+
+    // With the PS button on the controller.
+    void ToggleMouseWindow()
     {
-        if (tester == null || tester.IsDisposed) tester = new TesterForm(scale, Icon);
-        tester.Show();
-        tester.WindowState = FormWindowState.Normal;
-        tester.Activate();
+        if (mouse == null) return;
+        IntPtr front = Native.GetForegroundWindow();
+        Form f = Find(PaneKind.Mouse);
+        Pane pane = FindPane(PaneKind.Mouse);
+        if (f != null && front == (pane != null ? Handle : f.Handle)) { f.Close(); return; }
+        if (front == Handle) { Open(PaneKind.Mouse); return; }
+        // From another app, only the settings come to the front, not the whole window.
+        if (pane != null) PopOut(PaneKind.Mouse); else Open(PaneKind.Mouse, true);
+        Native.BringToFront(mouseWindow.Handle);
+    }
+
+    void ShowMouseWindow() { Open(PaneKind.Mouse); }
+
+    void SetOverlaySize(int percent)
+    {
+        if (percent == overlaySize) return;
+        overlaySize = percent;
+        Settings.OverlaySize = percent;
+        RefreshOverlay();
+    }
+
+    // With the D-pad, while the list is on screen.
+    void ResizeOverlay(int direction)
+    {
+        if (overlay == null || !overlay.Showing) return;
+        int largest = ControlsOverlay.Largest(Theme.Dpi, overlay.ShownOn);
+        SetOverlaySize(Math.Max(ControlsOverlay.Smallest, Math.Min(largest, Math.Min(overlaySize, largest) + direction * 5)));
+        if (mouseWindow != null && !mouseWindow.IsDisposed) mouseWindow.ShowListSize(overlaySize);
+    }
+
+    void ToggleOverlay()
+    {
+        if (mouse == null)
+        {
+            Popup.Show("Remote mode is off", "Turn on \"Use controller as mouse\" to see the controls.", Color.Gray, 4, WindowScale);
+            return;
+        }
+        if (overlay == null) overlay = new ControlsOverlay();
+        overlay.Toggle(Theme.Dpi, overlaySize, OverlayHint);
+        mouse.ListShown = overlay.Showing;
+        if (overlay.Showing) HideMediaBar();
+    }
+
+    void ToggleKeyboard()
+    {
+        if (mouse == null) return;
+        if (keyboard == null)
+        {
+            keyboard = new KeyboardForm { SwitchSound = SwitchKeyboardSound };
+            KeySounds.On = Settings.KeyboardSounds;
+            KeySounds.Volume = Settings.KeyboardVolume;
+            KeySounds.Style = Settings.KeyboardStyle;
+            keyboard.Zoom = () => mouse == null ? 1 : mouse.Zoomed;
+            keyboard.Changed = delegate { if (mouse != null) mouse.Keyboard = keyboard.Spot; };
+        }
+        keyboard.Toggle(overlaySize);
+    }
+
+    // With R3, or the button in the mouse settings.
+    void SwitchKeyboardSound()
+    {
+        Settings.KeyboardSounds = KeySounds.On = !Settings.KeyboardSounds;
+        if (keyboard != null) keyboard.Refresh(overlaySize);
+        if (mouseWindow != null && !mouseWindow.IsDisposed) mouseWindow.ShowSound();
+    }
+
+    string OverlayHint
+    {
+        get
+        {
+            return "Hide: press L3 + R3" + (overlayHotkeyActive ? " or " + HotkeyName(overlayHotkey) : "");
+        }
+    }
+
+    void RefreshOverlay()
+    {
+        if (overlay != null) overlay.Refresh(Theme.Dpi, overlaySize, OverlayHint);
+        if (keyboard != null) keyboard.Refresh(overlaySize);
+    }
+
+    bool SetOverlayHotkey(Keys keys)
+    {
+        Native.UnregisterHotKey(Handle, OverlayHotkeyId);
+        if (!RegisterHotkey(OverlayHotkeyId, keys))
+        {
+            overlayHotkeyActive = RegisterHotkey(OverlayHotkeyId, overlayHotkey);   // keep the old one
+            return false;
+        }
+        overlayHotkey = keys;
+        overlayHotkeyActive = true;
+        Settings.OverlayHotkey = keys;
+        return true;
+    }
+
+    // Only switched on and off in the app. While it is off, the app does not react to the controller's buttons at all.
+    // From the mouse settings. Opens where those are: inside this window or as a window of its own.
+    void EditProfiles(bool makeNew)
+    {
+        Open(PaneKind.Profiles, FindPane(PaneKind.Mouse) == null);
+        if (makeNew) profileWindow.NewProfile();
+    }
+
+    // Another profile, or a change to the one in use.
+    void ProfileChanged()
+    {
+        ControlList.Map = profiles.Current;
+        if (mouse != null) mouse.Map = profiles.Current;
+        if (Find(PaneKind.Mouse) != null) mouseWindow.ShowProfile();
+        RefreshOverlay();
+        if (!profiles.Current.Media) HideMediaBar();
+        else if (barProfile != profiles.Current) ShowMediaBar(PadAction.None);   // not after every change in the profile window
+        barProfile = profiles.Current;
+    }
+
+    MediaBar mediaBar;
+    Profile barProfile;
+
+    // When multimedia mode starts, and when a button is pressed in it. Not for pointing and scrolling, and not over the full list.
+    void ShowMediaBar(PadAction used)
+    {
+        if (mouse == null || !profiles.Current.Media || !Settings.MediaBar || overlay != null && overlay.Showing) return;
+        if (used >= PadAction.LeftClick && used <= PadAction.ScrollDown || used == PadAction.Keyboard || used == PadAction.Settings || used == PadAction.Zoom || used == PadAction.LastWindow || used == PadAction.PointerSize) return;
+        if (mediaBar == null) mediaBar = new MediaBar();
+        mediaBar.Open(profiles.Current, overlaySize, used);
+    }
+
+    void HideMediaBar() { if (mediaBar != null) mediaBar.Away(); }
+
+    // With the controller: the Create button was held.
+    void NextProfile()
+    {
+        profiles.Choose(profiles.All[(profiles.All.IndexOf(profiles.Current) + 1) % profiles.All.Count]);
+        ProfileChanged();
+        if (Find(PaneKind.Profiles) != null) profileWindow.ShowProfile();
+        Popup.ShowProfile(profiles.Current.Name, Blue, 5, WindowScale * 1.25f);   // larger, to be read from a couch
+    }
+
+    void ShowPointer()
+    {
+        if (mouse != null) BigPointer.Set(mouseSpeed.Pointer);
+        else BigPointer.Reset();
+    }
+
+    // With the mute button on the controller.
+    void NextPointerSize()
+    {
+        if (mouse == null) return;
+        mouseSpeed.Pointer = BigPointer.Next(mouseSpeed.Pointer);
+        Settings.SaveMouseSpeed(mouseSpeed);
+        ShowPointer();
+        if (mouseWindow != null && !mouseWindow.IsDisposed) mouseWindow.ShowPointerSize(mouseSpeed.Pointer);
+    }
+
+    SteamButton steamButton;
+    ToolStripMenuItem traySteam;
+
+    // It only listens while the mouse is off, and not while the test window is open.
+    void UpdateSteamButton()
+    {
+        traySteam.Checked = Settings.PSOpensSteam;
+        bool on = Settings.PSOpensSteam && mouse == null && !leaving && (tester == null || tester.IsDisposed);
+        if (on == (steamButton != null)) return;
+        if (on) steamButton = new SteamButton();
+        else { steamButton.Dispose(); steamButton = null; }
+    }
+
+    void SetMouse(bool on)
+    {
+        trayMouse.Checked = on;
+        if (on)
+        {
+            mouse = new PadMouse(mouseSpeed, () => BeginInvoke((Action)delegate { if (mouse != null) ToggleOverlay(); }),
+                direction => BeginInvoke((Action)delegate { ResizeOverlay(direction); }), () => BeginInvoke((Action)NextPointerSize), () => BeginInvoke((Action)ToggleMouseWindow));
+            mouse.OnProfile = () => BeginInvoke((Action)NextProfile);
+            mouse.OnKeyboard = () => BeginInvoke((Action)ToggleKeyboard);
+            mouse.OnKey = key => BeginInvoke((Action)delegate { if (keyboard != null) keyboard.Do(key); });
+            mouse.OnMedia = used => BeginInvoke((Action)delegate
+            {
+                if (used == PadAction.None && mediaBar != null && mediaBar.Showing) HideMediaBar(); else ShowMediaBar(used);
+            });
+            mouse.Map = profiles.Current;
+            ShowPointer();
+            ShowMediaBar(PadAction.None);
+            barProfile = profiles.Current;
+            mouse.Suspended = tester != null && !tester.IsDisposed;
+            UpdateSteamButton();
+            Popup.Show("Remote mode is on", "", Blue, 6, WindowScale, PadIcons.SticksHint);
+            return;
+        }
+        if (keyboard != null) keyboard.CloseKeyboard();
+        if (overlay != null && overlay.Showing) ToggleOverlay();   // the list is only shown while the mouse is on
+        mouse.Dispose();
+        mouse = null;
+        HideMediaBar();
+        UpdateSteamButton();
+        ShowPointer();
     }
 
     void OpenSupportPage()
@@ -823,8 +1876,8 @@ class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         // The X button hides the window or exits, as the switch says. "Exit" in the tray menu always exits.
-        if (e.CloseReason == CloseReason.UserClosing && closeSwitch.Checked) { e.Cancel = true; CancelCapture(); Hide(); }
-        else { if (tester != null) tester.Close(); tray.Visible = false; Native.UnregisterHotKey(Handle, HotkeyId); }
+        if (e.CloseReason == CloseReason.UserClosing && ToTray && !exiting) { e.Cancel = true; CancelCapture(); Hide(); }
+        else { leaving = true; if (tester != null) tester.Close(); if (mouse != null) mouse.Dispose(); UpdateSteamButton(); BigPointer.Reset(); tray.Visible = false; Native.UnregisterHotKey(Handle, HotkeyId); Native.UnregisterHotKey(Handle, OverlayHotkeyId); if (overlay != null) overlay.Dispose(); if (mediaBar != null) mediaBar.Dispose(); if (keyboard != null) keyboard.Dispose(); if (compact != null) compact.Dispose(); }
         base.OnFormClosing(e);
     }
 
@@ -833,10 +1886,22 @@ class MainForm : Form
         if (m.Msg == 0x0312 /* WM_HOTKEY */ && m.WParam.ToInt32() == HotkeyId)
         {
             monitorSwitch.Checked = !monitorSwitch.Checked;
-            Popup.Show(App.Name, "Monitoring is " + (monitoring ? "on" : "off"), monitoring ? Blue : Color.Gray, 3, scale);
+            Popup.Show(App.Name, "Monitoring is " + (monitoring ? "on" : "off"), monitoring ? Blue : Color.Gray, 3, WindowScale);
         }
+        else if (m.Msg == 0x0312 && m.WParam.ToInt32() == OverlayHotkeyId) ToggleOverlay();
         else if (m.Msg == ShowMessage) ShowWindow();
+        else if (m.Msg == 0x0214 /* WM_SIZING */) { StepResize(ref m); return; }
+        else if (m.Msg == 0x0232 /* WM_EXITSIZEMOVE */ && preview != null) EndResize();
+        else if (m.Msg == 0x1A) Theme.Update();   // a Windows setting changed, perhaps its light or dark mode
         base.WndProc(ref m);
+    }
+
+    protected override void ThemeChanged()
+    {
+        base.ThemeChanged();
+        RefreshOverlay();
+        if (compact != null) compact.Display(Batteries());
+        foreach (Pane p in panes) p.ShowTheme();
     }
 
     // ---- Battery ----
@@ -881,7 +1946,7 @@ class MainForm : Form
             BatteryTracker tracker = Tracker(c);
             ShowLowAlert(c.Name, c.PercentText, tracker == null || tracker.Rate <= 0 ? "" : "Play time left: " + tracker.PlayTime(DateTime.UtcNow) + ".");
         }
-        foreach (Alert a in health) Popup.Alert(a.Title, a.Text, Color.FromArgb(240, 175, 60), scale);
+        foreach (Alert a in health) Popup.Alert(a.Title, a.Text, Theme.Warn, WindowScale);
     }
 
     BatteryTracker Tracker(BatteryInfo c)
@@ -894,26 +1959,51 @@ class MainForm : Form
 
     void ShowLowAlert(string name, string percent, string timeLeft)
     {
-        Popup.Alert("Controller battery low: " + percent, name + " needs charging. " + timeLeft, Red, scale);
+        Popup.Alert("Controller battery low: " + percent, name + " needs charging. " + timeLeft, Red, WindowScale);
     }
+
+    // For compact mode, which looks like the battery card.
+    static Color TopLevelColor(BatteryInfo c) { using (Theme.In(Area.Top)) return LevelColor(c); }
 
     static Color LevelColor(BatteryInfo c)
     {
         return c.Percent < 0 ? Color.Gray
-            : c.Charging ? Blue
-            : c.Percent <= 20 ? Red
-            : c.Percent <= 40 ? Color.FromArgb(240, 175, 60)
-            : Color.FromArgb(80, 200, 120);
+            : !Theme.ColorBlind ? Theme.Readable(c.Charging ? ChargingColor : LevelSteps(c.Percent), Theme.Card, 1.6)   // the same as "Dynamic" on the tray icon
+            : c.Charging ? Theme.Good   // the lightning bolt shows that it is charging
+            : c.Percent <= 20 ? Theme.Bad
+            : c.Percent <= 40 ? Theme.Warn
+            : Theme.Good;
     }
 
-    // Darker than LevelColor, so the white number on the tray icon is easy to read.
+    static readonly Color ChargingColor = Color.FromArgb(25, 95, 195);
+
+    // Dark enough for the white number on the tray icon.
     Color TrayIconColor(BatteryInfo c)
     {
         return c == null || c.Percent < 0 ? Color.FromArgb(85, 90, 102)
-            : c.Charging ? Color.FromArgb(25, 95, 195)
-            : c.Percent <= 20 ? Color.FromArgb(190, 35, 35)
-            : c.Percent <= 40 ? Color.FromArgb(165, 85, 0)
+            : c.Charging ? (Theme.ColorBlind ? Color.FromArgb(232, 234, 240) : ChargingColor)
+            : trayColor.A == 0 ? LevelSteps(c.Percent)
+            : c.Percent <= 20 ? (Theme.ColorBlind ? LevelSteps(10) : Color.FromArgb(190, 35, 35))
+            : c.Percent <= 40 ? (Theme.ColorBlind ? LevelSteps(40) : Color.FromArgb(165, 85, 0))
             : trayColor;
+    }
+
+    int TrayPercent { get { return controllers != null && controllers.Count > 0 && controllers[0].Percent >= 0 ? controllers[0].Percent : 100; } }
+
+    // The colours of "Dynamic" at 0, 20, 40, 60, 80 and 100%. Everything between is mixed.
+    // Without colourblind mode, 20% and lower are one darker red, which is still clearly red.
+    static readonly Color LowRed = Color.FromArgb(190, 18, 26);
+    static readonly Color[] steps = { LowRed, Color.FromArgb(195, 45, 20), Color.FromArgb(190, 90, 0), Color.FromArgb(140, 110, 0), Color.FromArgb(75, 120, 15), Color.FromArgb(10, 115, 65) };
+    static readonly Color[] blindSteps = { Color.FromArgb(110, 30, 0), Color.FromArgb(185, 75, 0), Color.FromArgb(255, 200, 70), Color.FromArgb(190, 215, 240), Color.FromArgb(75, 145, 225), Color.FromArgb(10, 70, 160) };
+
+    static Color LevelSteps(int percent)
+    {
+        if (percent <= 20 && !Theme.ColorBlind) return LowRed;
+        Color[] list = Theme.ColorBlind ? blindSteps : steps;
+        int i = Math.Min(Math.Max(0, percent) / 20, list.Length - 2);
+        float t = Math.Min(1, percent / 20f - i);
+        Color a = list[i], b = list[i + 1];
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
     }
 
     void SelectTrayColor()
@@ -926,7 +2016,7 @@ class MainForm : Form
     {
         if (colorBox.SelectedIndex < TrayColors.Length) trayColor = TrayColors[colorBox.SelectedIndex];
         else
-            using (var dialog = new ColorDialog { Color = trayColor, FullOpen = true })
+            using (var dialog = new ColorDialog { Color = trayColor.A == 0 ? DefaultTrayColor : trayColor, FullOpen = true })
                 if (dialog.ShowDialog(this) == DialogResult.OK) trayColor = Color.FromArgb(255, dialog.Color);
         Settings.TrayColor = trayColor;
         SelectTrayColor();
@@ -934,12 +2024,24 @@ class MainForm : Form
         RefreshDisplay();
     }
 
+    // Of the battery card. Hidden details make it smaller.
+    const int FullCard = 236;
+    int CardHeight { get { return FullCard - (look.PlayTime ? 0 : 26) - (look.DrainRate ? 0 : 26) - (look.Health ? 0 : 50); } }
+
     void RefreshDisplay()
     {
-        int top = controllers == null || controllers.Count == 0 ? S(EmptyHeight) : S(RowHeight) * controllers.Count;
-        ClientSize = new Size(S(360), top + panel.Height);
-        panel.Top = top;
-        Invalidate();
+        if (wasColorBlind != Theme.ColorBlind)
+        {
+            wasColorBlind = Theme.ColorBlind;
+            if (wasColorBlind && trayColor == DefaultTrayColor)   // green is hard to tell from the low battery colours
+            {
+                Settings.TrayColor = trayColor = Dynamic;
+                SelectTrayColor();
+            }
+        }
+        colorBox.Invalidate();
+        Arrange();
+        if (compact != null) compact.Display(Batteries());
 
         trayMonitor.Checked = monitoring;
         BatteryInfo first = controllers != null && controllers.Count > 0 ? controllers[0] : null;
@@ -963,9 +2065,9 @@ class MainForm : Form
         using (var centre = new StringFormat(StringFormatFlags.NoWrap) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
         {
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-            g.FillRectangle(back, 0, 0, 32, 32);
-            // Black text if the user picks a light colour
-            bool light = color.R * 0.299 + color.G * 0.587 + color.B * 0.114 > 150;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath shape = PadIcons.Box(0, 0, 31.5f, 31.5f, 14, 14)) g.FillPath(back, shape);
+            bool light = Theme.Contrast(color, Color.Black) > Theme.Contrast(color, Color.White) * 1.4;   // black text on a light colour
             g.DrawString(text, font, light ? Brushes.Black : Brushes.White, new RectangleF(-8, 0, 48, 33), centre);
             return Icon.FromHandle(bitmap.GetHicon());
         }
@@ -973,13 +2075,13 @@ class MainForm : Form
 
     // ---- Shortcut ----
 
-    bool RegisterHotkey(Keys keys)
+    bool RegisterHotkey(int id, Keys keys)
     {
         uint modifiers = 0x4000;   // no repeat while held
         if ((keys & Keys.Alt) != 0) modifiers |= 1;
         if ((keys & Keys.Control) != 0) modifiers |= 2;
         if ((keys & Keys.Shift) != 0) modifiers |= 4;
-        return Native.RegisterHotKey(Handle, HotkeyId, modifiers, (uint)(keys & Keys.KeyCode));
+        return Native.RegisterHotKey(Handle, id, modifiers, (uint)(keys & Keys.KeyCode));
     }
 
     // Two modifiers, or an F-key: anything less would take over keys used for typing or by other programs.
@@ -1013,11 +2115,11 @@ class MainForm : Form
     {
         if (!capturing) return;
         capturing = false;
-        hotkeyActive = RegisterHotkey(hotkey);
+        hotkeyActive = RegisterHotkey(HotkeyId, hotkey);
         UpdateHotkeyText();
     }
 
-    protected override void OnDeactivate(EventArgs e) { CancelCapture(); base.OnDeactivate(e); }
+    protected override void OnDeactivate(EventArgs e) { CancelCapture(); if (Find(PaneKind.Mouse) != null) mouseWindow.StopCapture(); base.OnDeactivate(e); }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keys)
     {
@@ -1032,7 +2134,7 @@ class MainForm : Form
     void TrySetHotkey(Keys keys)
     {
         if (!IsUsableHotkey(keys)) { hotkeyButton.Text = "Use Ctrl+Alt+key"; return; }
-        if (!RegisterHotkey(keys)) { hotkeyButton.Text = "In use, try another"; return; }
+        if (!RegisterHotkey(HotkeyId, keys)) { hotkeyButton.Text = "In use, try another"; return; }
         hotkey = keys;
         hotkeyActive = true;
         capturing = false;
@@ -1044,59 +2146,68 @@ class MainForm : Form
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        Graphics g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-        g.ScaleTransform(scale, scale);
-        using (var title = new Font("Arial", 15, GraphicsUnit.Pixel))
-        using (var big = new Font("Arial", 42, FontStyle.Bold, GraphicsUnit.Pixel))
-        using (var grey = new SolidBrush(Grey))
+        using (Theme.In(Area.Top))
         {
-            if (controllers == null || controllers.Count == 0)
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            g.TranslateTransform(origin.X, origin.Y);
+            g.ScaleTransform(scale, scale);
+            g.TranslateTransform(Margin16, Margin16);
+            using (var title = new Font("Arial", 15, GraphicsUnit.Pixel))
+            using (var big = new Font("Arial", 42, FontStyle.Bold, GraphicsUnit.Pixel))
             {
-                string message = !monitoring ? "Monitoring is off"
-                    : controllers == null ? "Looking for a controller..."
-                    : "No DualSense found.\nConnect it by USB or Bluetooth.";
-                using (var centre = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                    g.DrawString(message, title, grey, new RectangleF(0, 0, 360, EmptyHeight), centre);
-                return;
-            }
+                if (controllers == null || controllers.Count == 0)
+                {
+                    Theme.DrawCard(g, 0, 0, 360, EmptyHeight);
+                    string message = !monitoring ? "Monitoring is off"
+                        : controllers == null ? "Looking for a controller..."
+                        : "No DualSense found.\nConnect it by USB or Bluetooth.";
+                    using (Theme.InCard(0, EmptyHeight))
+                    using (Theme.At(EmptyHeight / 2f))
+                    using (var grey = new SolidBrush(Grey))
+                    using (var centre = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                        g.DrawString(message, title, grey, new RectangleF(0, 0, 360, EmptyHeight), centre);
+                    return;
+                }
 
-            for (int i = 0; i < controllers.Count; i++)
-            {
-                BatteryInfo c = controllers[i];
-                int y = i * RowHeight;
-                g.DrawString(c.Name + "  \u00B7  " + c.Connection, title, grey, 18, y + 14);
-                g.DrawString(c.PercentText, big, Brushes.White, 12, y + 34);
-                g.DrawString(c.State, title, grey, 20, y + 94);
+                for (int i = 0; i < controllers.Count; i++)
+                {
+                    BatteryInfo c = controllers[i];
+                    int y = i * (CardHeight + Gap);
+                    Theme.DrawCard(g, 0, y, 360, CardHeight);
+                    using (Theme.InCard(y, CardHeight))
+                    {
+                        Func<Color> text = () => Theme.Text, grey = () => Grey;
+                        string name = c.Name + "  \u00B7  " + c.Connection;
+                        float fits = Math.Min(1, 198 / g.MeasureString(name, title).Width);   // "DualSense Edge" is long, and the compact button is next to it
+                        using (var smaller = new Font("Arial", 15 * fits, GraphicsUnit.Pixel)) Theme.DrawLine(g, name, smaller, grey, 18, y + 14 + (1 - fits) * 9);
+                        Theme.DrawLine(g, c.PercentText, big, text, 12, y + 36);
+                        Theme.DrawLine(g, c.State, title, grey, 20, y + 94);
 
-                // Battery outline, tip and fill
-                using (var pen = new Pen(Grey, 3)) g.DrawRectangle(pen, 200, y + 38, 126, 48);
-                g.FillRectangle(grey, 329, y + 52, 6, 20);
-                if (c.Percent >= 0)
-                    using (var fill = new SolidBrush(LevelColor(c)))
-                        g.FillRectangle(fill, 205, y + 43, 116 * Math.Max(c.Percent, 5) / 100f, 38);
+                        using (Theme.At(y + 67)) new BatteryPicture { Percent = c.Percent, Color = LevelColor(c), Charging = c.Charging }.DrawBattery(g, 204, y + 44, 46);
 
-                BatteryTracker tracker = Tracker(c);
-                if (tracker == null) continue;
-                Health health = tracker.GetHealth();
-                Brush healthColor = health == Health.Good ? Brushes.LightGreen : health == Health.BelowNormal ? Brushes.Orange
-                    : health == Health.Worn ? Brushes.Salmon : Brushes.White;
-                DrawStat(g, y + 126, "Estimated play time left:", tracker.PlayTime(DateTime.UtcNow), Brushes.White, grey);
-                DrawStat(g, y + 152, "Drain rate", tracker.DrainRate, Brushes.White, grey);
-                DrawStat(g, y + 178, "Battery health", tracker.HealthText, healthColor, grey);
-                using (var note = new Font("Arial", 12, GraphicsUnit.Pixel)) g.DrawString(tracker.HealthNote, note, grey, 20, y + 206);
+                        BatteryTracker tracker = Tracker(c);
+                        if (tracker == null) continue;
+                        Health health = tracker.GetHealth();
+                        int line = y + 126;
+                        if (look.PlayTime) { DrawStat(g, line, "Estimated play time left:", tracker.PlayTime(DateTime.UtcNow), text, grey); line += 26; }
+                        if (look.DrainRate) { DrawStat(g, line, "Drain rate", tracker.DrainRate, text, grey); line += 26; }
+                        if (!look.Health) continue;
+                        DrawStat(g, line, "Battery health", tracker.HealthText, () => health == Health.Good ? Theme.Good : health == Health.BelowNormal ? Theme.Warn : health == Health.Worn ? Theme.Bad : Theme.Text, grey);
+                        using (var note = new Font("Arial", 12, GraphicsUnit.Pixel)) Theme.DrawLine(g, tracker.HealthNote, note, grey, 20, line + 28);
+                    }
+                }
             }
         }
     }
 
-    static void DrawStat(Graphics g, int y, string label, string value, Brush valueColor, Brush labelColor)
+    static void DrawStat(Graphics g, int y, string label, string value, Func<Color> valueColor, Func<Color> labelColor)
     {
         using (var font = new Font("Arial", 14, GraphicsUnit.Pixel))
-        using (var right = new StringFormat { Alignment = StringAlignment.Far })
         {
-            g.DrawString(label, font, labelColor, 19, y);
-            g.DrawString(value, font, valueColor, new RectangleF(120, y, 224, 20), right);
+            Theme.DrawLine(g, label, font, labelColor, 19, y);
+            Theme.DrawLineRight(g, value, font, valueColor, 344, y);
         }
     }
 }
@@ -1106,7 +2217,7 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
-        // "DualSenseBattery.exe --print > out.txt" writes one reading as text instead of opening a window.
+        // "dsu.exe --print > out.txt" writes one reading as text instead of opening a window.
         if (Array.IndexOf(args, "--print") >= 0)
         {
             List<BatteryInfo> all = DualSense.ReadAll();
