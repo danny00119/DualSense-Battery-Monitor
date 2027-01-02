@@ -88,7 +88,7 @@ The keyboard opens with Triangle. Move with the D-pad or the left stick, and pre
 
 ## Privacy
 
-The app has no internet features. The Ko-fi link only opens a page in your browser. Settings, the controller's hardware address and its battery history stay on your PC, in the registry under `HKEY_CURRENT_USER\Software\SofaPad`.
+The app has no internet features. Its links only open a page in your browser. Settings, the controller's hardware address and its battery history stay on your PC, in the registry under `HKEY_CURRENT_USER\Software\SofaPad`. See the [privacy policy](PRIVACY.md).
 
 **To remove the app:** turn off "Start with Windows", click "Desktop icon" and "Start Menu" if they have a tick, exit it from the tray icon, then delete the file and that registry key.
 
@@ -100,7 +100,7 @@ Double-click `build.bat`. It uses the C# compiler that comes with Windows, and p
 
 ## Problems and ideas
 
-Open an [issue](../../issues). Please say which controller and Windows version you have, and whether you use Bluetooth or USB.
+Open an [issue](../../issues). Please say which controller and Windows version you have, and whether you use Bluetooth or USB. "Report a bug" in the app's Help opens the same page.
 
 ## Support
 
